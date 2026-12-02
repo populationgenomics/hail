@@ -31,6 +31,11 @@ class GetJobResponseV1Alpha(TypedDict):
     inst_coll: NotRequired[str]
 
 
+class GetJobPreemptionCostsResponseV1Alpha(TypedDict):
+    retried_attempts_cost: Optional[float]
+    projected_nonpreemptible_cost: Optional[float]
+
+
 class JobListEntryV1Alpha(TypedDict):
     batch_id: int
     job_id: int
@@ -53,40 +58,6 @@ class JobListEntryV1Alpha(TypedDict):
 class GetJobsResponseV1Alpha(TypedDict):
     jobs: List[JobListEntryV1Alpha]
     last_job_id: NotRequired[int]
-
-
-class JobOffsetPagination(TypedDict):
-    current_job_offset: int
-    next_page_job_offset: Optional[int]
-    page_size: int
-    total_jobs: int
-
-
-class AttemptTimingV1Alpha(TypedDict):
-    attempt_id: str
-    start_time: Optional[int]
-    end_time: Optional[int]
-    reason: Optional[str]
-
-
-class JobTimingV1Alpha(TypedDict):
-    job_id: int
-    attempts: List[AttemptTimingV1Alpha]
-
-
-class GetBatchTimingResponseV1Alpha(TypedDict):
-    data: List[JobTimingV1Alpha]
-    pagination: JobOffsetPagination
-
-
-class JobGraphEntryV1Alpha(TypedDict):
-    job_id: int
-    parent_ids: List[int]
-
-
-class GetJobGraphResponseV1Alpha(TypedDict):
-    data: List[JobGraphEntryV1Alpha]
-    pagination: JobOffsetPagination
 
 
 class GetJobGroupResponseV1Alpha(TypedDict):

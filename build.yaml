@@ -479,6 +479,8 @@ steps:
         script: /io/sql/010-refactor-roles.sql
       - name: refactor-system-permissions
         script: /io/sql/011-refactor-system-permissions.sql
+      - name: add-create-quotes-permission
+        script: /io/sql/012-add-create-quotes-permission.sql
     inputs:
       - from: /repo/auth/sql
         to: /io/sql
@@ -1697,6 +1699,10 @@ steps:
       - merge_code
   - kind: buildImage2
     name: hail_linting_image
+    resources:
+      storage: 20Gi
+      cpu: "2"
+      memory: standard
     contextPath: /io/repo
     dockerFile:
       inline: |
@@ -2324,6 +2330,9 @@ steps:
       - name: ci-events
         script: /io/sql/008-ci-events.sql
         online: true
+      - name: ci-events-event-varchar
+        script: /io/sql/009-ci-events-event-varchar.sql
+        online: true
     inputs:
       - from: /repo/ci/sql
         to: /io/sql
@@ -2662,6 +2671,9 @@ steps:
         online: true
       - name: fix-provisioning-availability-bug
         script: /io/sql/121-fix-provisioning-availability-bug.sql
+        online: true
+      - name: billing-quotes
+        script: /io/sql/122-billing-quotes.sql
         online: true
     inputs:
       - from: /repo/batch/sql
@@ -3150,9 +3162,11 @@ steps:
               --durations=50 \
               --log-date-format="%Y-%m-%dT%H:%M:%S" \
               --log-format="%(asctime)s %(levelname)s %(name)s %(filename)s:%(lineno)d:%(funcName)s %(message)s" \
-              -k "not test_scale and not test_invariants" \
               --timeout=360 \
-              /io/test/test_batch.py
+              /io/test/test_batch.py \
+              /io/test/test_accounts.py \
+              /io/test/test_aioclient.py \
+              /io/test/test_dag.py
     inputs:
       - from: /repo/batch/test
         to: /io/test
@@ -3215,7 +3229,15 @@ steps:
               --durations=50 \
               --timeout=120 \
               -o timeout_func_only=true \
-              /io/test/test_db_framework.py
+              /io/test/test_db_framework.py \
+              /io/test/test_preemption_costs_db.py \
+              /io/test/test_billing_invariant_triggers.py \
+              /io/test/test_billing_grants.py \
+              /io/test/test_billing_project_management.py \
+              /io/test/test_billing_reporting.py \
+              /io/test/test_billing_review_fixes.py \
+              /io/test/test_quote_management.py \
+              /io/test/test_job_list_db.py
     inputs:
       - from: /repo/batch/test
         to: /io/test
@@ -3235,6 +3257,42 @@ steps:
       - dev
     clouds:
       - gcp
+    dependsOn:
+      - merge_code
+      - batch_image
+  - kind: runImage
+    name: test_batch_unit
+    resources:
+      memory: standard
+      cpu: '0.25'
+    image:
+      valueFrom: batch_image.image
+    script: |
+      set -ex
+      hail-pip-install -r /io/dev-requirements.txt
+      cd /io
+      python3 -m pytest \
+              --color=yes \
+              -Werror:::hail -Werror:::hailtop -Werror::ResourceWarning \
+              --log-cli-level=INFO \
+              -s \
+              -r A \
+              -vv \
+              --instafail \
+              --durations=50 \
+              /io/test/test_utils.py \
+              /io/test/test_time_limited_max_size_cache.py \
+              /io/test/test_job_list_unit.py \
+              /io/test/test_worker_api_auth.py
+    inputs:
+      - from: /repo/batch/test
+        to: /io/test
+      - from: /repo/hail/python/dev/pinned-requirements.txt
+        to: /io/dev-requirements.txt
+    timeout: 600
+    scopes:
+      - test
+      - dev
     dependsOn:
       - merge_code
       - batch_image

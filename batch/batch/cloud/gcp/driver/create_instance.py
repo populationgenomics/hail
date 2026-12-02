@@ -141,7 +141,7 @@ def create_vm_config(
                 'autoDelete': True,
                 'initializeParams': {
                     # NB: create a new worker image with gcp-create-worker-image.sh
-                    'sourceImage': f'projects/{project}/global/images/batch-worker-25',
+                    'sourceImage': f'projects/{project}/global/images/batch-worker-27',
                     'diskType': f'projects/{project}/zones/{zone}/diskTypes/{boot_disk_type}',
                     'diskSizeGb': str(boot_disk_size_gb),
                     **gcp_hyperdisk_performance_overrides(boot_disk_type),
@@ -320,19 +320,35 @@ mkdir -p /batch/jvm-container-logs/
 
 # private job network = 172.20.0.0/16
 # public job network = 172.21.0.0/16
-# [all networks] Rewrite traffic coming from containers to masquerade as the host
+INTERNET_INTERFACE=$(ip link list | grep ens | awk -F": " '{{ print $2 }}')
+
+# [all networks]
+# Rewrites traffic coming from containers to masquerade as the host
 iptables --table nat --append POSTROUTING --source 172.20.0.0/15 --jump MASQUERADE
+# Disallows any forwarded traffic not allowed by a rule below or by the per-job rules the worker adds
+iptables --policy FORWARD DROP
 
 # [public]
-# Send public jobs' metadata server requests to the batch worker itself
+# Sends jobs' metadata server requests to the job's own metadata server on this worker
 iptables --table nat --append PREROUTING --source 172.21.0.0/16 --destination 169.254.169.254 -p tcp -j REDIRECT --to-ports 5555
-# Allow the internal gateway
-iptables --append FORWARD --destination $INTERNAL_GATEWAY_IP --jump ACCEPT
-# And this worker
-iptables --append FORWARD --destination $IP_ADDRESS --jump ACCEPT
-# Allow traffic going to the internet
-INTERNET_INTERFACE=$(ip link list | grep ens | awk -F": " '{{ print $2 }}')
-iptables --append FORWARD --out-interface $INTERNET_INTERFACE ! --destination 10.128.0.0/16 --jump ACCEPT
+# Allows replies from a job's exposed port (job `port` option) to whoever connected to it
+iptables --append FORWARD --source 172.21.0.0/16 --match conntrack --ctstate ESTABLISHED --jump ACCEPT
+# Allows Hail service APIs (hailtop, Query-on-Batch) via the internal gateway's HTTP port. Must come before the block below
+iptables --append FORWARD --source 172.21.0.0/16 --out-interface $INTERNET_INTERFACE --destination $INTERNAL_GATEWAY_IP -p tcp --dport 80 --jump ACCEPT
+# Disallows everything that isn't the internet: the VPC, GKE pods and services, Cloud SQL, the VM metadata server.
+# Ranges are the IANA special-purpose ranges that aren't globally routable, plus multicast
+# (https://www.iana.org/assignments/iana-ipv4-special-registry)
+for NON_INTERNET_RANGE in \
+    0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 \
+    192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
+    iptables --append FORWARD --source 172.21.0.0/16 --out-interface $INTERNET_INTERFACE --destination $NON_INTERNET_RANGE --jump DROP
+done
+# Allows jobs' outbound traffic to the internet (replies come back in via the per-job rules the worker adds)
+iptables --append FORWARD --source 172.21.0.0/16 --out-interface $INTERNET_INTERFACE --jump ACCEPT
+# Allows the redirected metadata server requests to reach this worker
+iptables --append INPUT --source 172.21.0.0/16 -p tcp --dport 5555 --jump ACCEPT
+# Disallows anything else addressed to this worker, e.g. the worker API
+iptables --append INPUT --source 172.21.0.0/16 --jump DROP
 
 # [private]
 # Allow all traffic from the private job network
@@ -350,6 +366,47 @@ docker pull $BATCH_WORKER_IMAGE || \
 (echo 'pull failed, retrying' && sleep 15 && docker pull $BATCH_WORKER_IMAGE)
 
 BATCH_WORKER_IMAGE_ID=$(docker inspect $BATCH_WORKER_IMAGE --format='{{{{.Id}}}}' | cut -d':' -f2)
+
+# Log the kernel modules loaded before the worker starts, then any loaded since, to learn which
+# modules jobs need
+BOOT_MODULES=$(cut -d' ' -f1 /proc/modules | sort)
+modules_loaded_since_boot() {{
+    comm -13 <(echo "$BOOT_MODULES") <(cut -d' ' -f1 /proc/modules | sort) | tr '\n' ' '
+}}
+echo "kernel modules before worker start: $(echo $BOOT_MODULES)"
+(
+    set +x
+    LOGGED=""
+    while sleep 300; do
+        NEW=$(modules_loaded_since_boot)
+        if [ "$NEW" != "$LOGGED" ]; then
+            echo "kernel modules loaded since worker start: $NEW"
+            LOGGED="$NEW"
+        fi
+    done
+) &
+
+# Log each distinct process (by name and cgroup) that calls io_uring_setup, to learn whether anything
+# uses io_uring. Fires on attempts, so it also shows who gets EPERM once io_uring is disabled
+IO_URING_SETUP_EVENT=/sys/kernel/tracing/events/syscalls/sys_enter_io_uring_setup
+if [ -d $IO_URING_SETUP_EVENT ]; then
+    echo 1 > $IO_URING_SETUP_EVENT/enable
+    (
+        set +x
+        declare -A SEEN
+        while read -r line; do
+            comm=$(echo "$line" | sed -E 's/^ *(.*)-[0-9]+ +\[.*$/\1/')
+            pid=$(echo "$line" | sed -E 's/^.*-([0-9]+) +\[.*$/\1/')
+            cgroup=$(cat /proc/$pid/cgroup 2>/dev/null | tr '\n' ' ')
+            if [ -z "${{SEEN["$comm $cgroup"]}}" ]; then
+                SEEN["$comm $cgroup"]=1
+                echo "io_uring_setup called: comm=$comm pid=$pid cgroup=$cgroup"
+            fi
+        done < /sys/kernel/tracing/trace_pipe
+    ) &
+else
+    echo "io_uring_setup tracepoint not available, not logging io_uring use"
+fi
 
 # So here I go it's my shot.
 docker run \
@@ -402,6 +459,8 @@ $BATCH_WORKER_IMAGE \
 python3 -u -m batch.worker.worker >worker.log 2>&1
 
 [ $? -eq 0 ] || tail -n 1000 worker.log
+
+echo "kernel modules loaded since worker start (worker exited): $(modules_loaded_since_boot)"
 
 while true; do
 gcloud -q compute instances delete $NAME --zone=$ZONE

@@ -8,6 +8,7 @@ import is.hail.collection.FastSeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.ir
 import is.hail.expr.ir._
+import is.hail.expr.ir.Scopes.ScopesSyntax
 import is.hail.expr.ir.defs._
 import is.hail.io.BufferSpec
 import is.hail.io.index.IndexType
@@ -413,14 +414,14 @@ class IndependentExtractedAggs(
 
 object Extract {
 
-  // All lets whose value depends on `name` (either directly or transitively through previous lets)
-  // are returned in the first array, the rest are in the second.
-  /* TODO: this is only being used to do ad hoc code motion. Remove when we have a real code motion
-   * pass. */
-  private def partitionDependentLets(lets: IndexedSeq[(Name, IR)], name: Name)
+  // All lets whose value depends on any of `names` (either directly or transitively through
+  // previous lets) are returned in the first array, the rest are in the second.
+  //  TODO: This is only being used to do ad hoc code motion.
+  //       Remove when we have a real code motion pass.
+  private def partitionDependentLets(lets: IndexedSeq[(Name, IR)], names: Name*)
     : (IndexedSeq[(Name, IR)], IndexedSeq[(Name, IR)]) = {
     val depBindings = mutable.HashSet.empty[Name]
-    depBindings += name
+    depBindings ++= names
 
     val dep = ArraySeq.newBuilder[(Name, IR)]
     val indep = ArraySeq.newBuilder[(Name, IR)]
@@ -491,7 +492,7 @@ object Extract {
 
     val postAggIR = extract(
       ir,
-      BindingEnv.empty.bindEval(resultName, BindingState.result(isScan)),
+      BindingEnv.empty.createAgg.createScan.bindEval(resultName, BindingState.result(isScan)),
       initBindings,
       initBuilder,
       seqBuilder,
@@ -600,8 +601,9 @@ object Extract {
               this.extract(value, newEnv, nested, initBuilder, seqBuilder, memo, result, r, isScan)
             bindingsTemp += name -> newValue
             newEnv = newEnv.bindEval(name, BindingState.movable)
-          case Binding(name, value, _) =>
+          case Binding(name, value, scope) =>
             seqBuilder += name -> value
+            newEnv = newEnv.bind(scope, FastSeq(name -> BindingState.varying(name)))
         }
         val newBody =
           this.extract(body, newEnv, nested, initBuilder, seqBuilder, memo, result, r, isScan)
@@ -756,7 +758,9 @@ object Extract {
         val rt = TArray(TTuple(nestedSigs.map(_.resultType): _*))
         adjust(transformed, Env(localResult -> rt.elementType))
 
-        val (dependent, independent) = partitionDependentLets(newSeq.result(), elementName)
+        // Both names change per element: a let that reads either must stay in the loop.
+        val (dependent, independent) =
+          partitionDependentLets(newSeq.result(), elementName, indexName)
 
         val aRef = Ref(freshName(), a.typ)
         val aLen = Ref(freshName(), TInt32)
@@ -814,9 +818,7 @@ object Extract {
           this.extract(a, env, initBindings, initBuilder, seqBuilder, memo, result, r, isScan)
         StreamAggScan(newA, name, query)
       case x =>
-        x.mapChildrenWithIndex { case (child: IR, i) =>
-          val newEnv = env.extend(Bindings.get(x, i).map((n, _) => BindingState.varying(n)))
-
+        x.mapChildrenWithEnv(env)((n, _) => BindingState.varying(n)) { case (child: IR, newEnv) =>
           this.extract(child, newEnv, initBindings, initBuilder, seqBuilder, memo,
             result, r, isScan)
         }

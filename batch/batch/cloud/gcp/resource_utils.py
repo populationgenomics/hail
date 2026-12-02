@@ -10,6 +10,11 @@ GCP_MAX_PERSISTENT_SSD_SIZE_GIB = 64 * 1024
 
 GCP_MACHINE_FAMILY = 'n1'
 
+# The share of autoscaled pool instances created as n4 rather than GCP_MACHINE_FAMILY, while n4 is
+# rolled out gradually: n4's CPU and Hyperdisk quotas are too small to move the pools over at once.
+# Jobs are still sized for GCP_MACHINE_FAMILY, which never has more memory per core than n4.
+GCP_POOL_N4_FRACTION = 0.1
+
 MEMORY_PER_CORE_MIB = {
     ('n1', 'standard'): 3840,
     ('n1', 'highmem'): 6656,
@@ -376,6 +381,16 @@ def family_worker_type_cores_to_gcp_machine_type(family: str, worker_type: str, 
     return f'{family}-{worker_type}-{cores}'
 
 
+def gcp_pool_rollout_machine_type(cores: int, worker_type: str, draw: float) -> Optional[str]:
+    """The n4 machine type a new autoscaled pool instance is rolled out onto, given a uniform random
+    `draw` in [0, 1): an n4 machine type for a GCP_POOL_N4_FRACTION share of draws, and None for the
+    rest or when n4 has no machine type with this worker type and core count."""
+    n4_machine_type = family_worker_type_cores_to_gcp_machine_type('n4', worker_type, cores)
+    if draw < GCP_POOL_N4_FRACTION and n4_machine_type in MACHINE_TYPE_TO_PARTS:
+        return n4_machine_type
+    return None
+
+
 def gcp_worker_memory_per_core_mib(machine_family: str, worker_type: str) -> int:
     machine_worker_key = (machine_family, worker_type)
     assert machine_worker_key in MEMORY_PER_CORE_MIB, machine_worker_key
@@ -427,6 +442,14 @@ def gcp_data_disk_type(machine_family: str) -> str:
     return 'pd-ssd'
 
 
+def gcp_external_storage_disk_type(machine_family: str) -> str:
+    """The type of the disk a pool worker creates and attaches for a job whose storage request
+    doesn't fit on the instance's data disk."""
+    if machine_family == 'n4':
+        return 'hyperdisk-balanced'
+    return 'pd-ssd'
+
+
 def gcp_data_disk_device_name(machine_family: str, machine_type: str) -> str:
     # Hyperdisk (n4) is NVMe-attached, like g2's local NVMe SSD, rather than the SCSI 'sdb'
     # device used by classic Persistent Disk.
@@ -447,7 +470,8 @@ GCP_HYPERDISK_BALANCED_FREE_THROUGHPUT_MIB_PER_SEC = 140
 
 
 def gcp_hyperdisk_performance_overrides(disk_type: str) -> Dict[str, str]:
-    """Extra `disks[].initializeParams` fields to pin a Hyperdisk-family disk at GCP's free
+    """Extra disk fields (in an instance's `disks[].initializeParams`, or in the body of a
+    standalone disk insert) to pin a Hyperdisk-family disk at GCP's free
     provisioned-IOPS/throughput baseline, to avoid an unintended billing surcharge (see
     GCP_HYPERDISK_BALANCED_FREE_IOPS above). Returns {} for non-Hyperdisk disk types, since
     provisionedIops/provisionedThroughput are rejected by the API for e.g. pd-ssd."""

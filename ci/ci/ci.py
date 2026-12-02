@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 import traceback
 from collections import defaultdict
 from contextlib import AsyncExitStack
@@ -54,7 +55,7 @@ from web_common import (
 )
 
 from .constants import AUTHORIZED_USERS, TEAMS, User
-from .environment import CLOUD, DEFAULT_NAMESPACE, DOMAIN, STORAGE_URI
+from .environment import CLOUD, DEFAULT_NAMESPACE, DOMAIN, GITHUB_WEBHOOK_SECRET, STORAGE_URI
 from .envoy import Service, create_cds_response, create_rds_response
 from .events import CIEvent, cleanup_old_events, record_event
 from .github import (
@@ -103,6 +104,8 @@ class PRConfig(TypedDict):
     reviewers: Set[str]
     labels: Set[str]
     out_of_date: bool
+    review_requests: List[Dict[str, Any]]
+    reviews: List[Dict[str, Any]]
 
 
 async def pr_config(app: web.Application, pr: PR) -> PRConfig:
@@ -124,6 +127,8 @@ async def pr_config(app: web.Application, pr: PR) -> PRConfig:
         'reviewers': pr.reviewers,
         'labels': pr.labels,
         'out_of_date': pr.build_state in ['failure', 'success', None] and not pr.is_up_to_date(),
+        'review_requests': [r._asdict() for r in pr.review_requests],
+        'reviews': [r._asdict() for r in pr.reviews],
     }
 
 
@@ -169,6 +174,8 @@ async def index(request: web.Request, userdata: UserData) -> web.Response:
     page_context = {
         'watched_branches': wb_configs,
         'frozen_merge_deploy': request.app[AppKeys.FROZEN_MERGE_DEPLOY],
+        # Kept out of WatchedBranchConfig, which read_ci JSON endpoints also return
+        'graphql_rate_limits': [wb.graphql_rate_limit for wb in watched_branches],
     }
     return await render_template('ci', request, userdata, 'index.html', page_context)
 
@@ -658,49 +665,134 @@ async def pull_request_review_callback(event):
             )
 
 
-async def github_callback_handler(request: web.Request):
-    event = gh_sansio.Event.from_http(request.headers, await request.read())
-    event.app = request.app  # type: ignore
+GITHUB_WEBHOOK_REJECTION_EVENT_INTERVAL_SECS = 600
+_last_github_webhook_rejection_event: Optional[float] = None
+
+
+async def record_github_webhook_rejection(db: Database, message: str):
+    # Rate limited: rejected deliveries are unauthenticated, so they mustn't be able to flood ci_events.
+    global _last_github_webhook_rejection_event
+    now = time.monotonic()
+    if (
+        _last_github_webhook_rejection_event is not None
+        and now - _last_github_webhook_rejection_event < GITHUB_WEBHOOK_REJECTION_EVENT_INTERVAL_SECS
+    ):
+        return
+    _last_github_webhook_rejection_event = now
+    await record_event(db, CIEvent.GITHUB_WEBHOOK_REJECTED, message=message)
+
+
+async def dispatch_github_event(app: web.Application, event: gh_sansio.Event):
+    event.app = app  # type: ignore
     await gh_router.dispatch(event)
 
 
 @routes.post('/github_callback')
 async def github_callback(request: web.Request):
-    await asyncio.shield(github_callback_handler(request))
+    headers = request.headers
+    body = await request.read()
+    delivery_id = headers.get('X-GitHub-Delivery', '<none>')[:64]
+    event_type = headers.get('X-GitHub-Event', '<none>')[:64]
+    delivery = f'delivery {delivery_id!r}, event {event_type!r}'
+
+    # Require SHA-256 explicitly: gidgethub would otherwise fall back to the legacy SHA-1 header.
+    if GITHUB_WEBHOOK_SECRET is not None and 'X-Hub-Signature-256' not in headers:
+        log.warning(f'rejected github webhook ({delivery}): missing X-Hub-Signature-256')
+        raise web.HTTPUnauthorized()
+
+    try:
+        event = gh_sansio.Event.from_http(headers, body, secret=GITHUB_WEBHOOK_SECRET)
+    except gidgethub.ValidationFailure as e:
+        log.warning(f'rejected github webhook ({delivery}): {e}')
+        if 'X-Hub-Signature-256' in headers or 'X-Hub-Signature' in headers:
+            await record_github_webhook_rejection(request.app[AppKeys.DB], f'{delivery}: {e}')
+        raise web.HTTPUnauthorized()
+    except (gidgethub.BadRequest, KeyError) as e:
+        log.warning(f'rejected github webhook ({delivery}): malformed: {e!r}')
+        raise web.HTTPBadRequest()
+
+    request.app[AppKeys.TASK_MANAGER].ensure_future(dispatch_github_event(request.app, event))
     return web.Response(status=200)
 
 
-async def remove_namespace_from_db(db: Database, namespace: str):
+async def remove_namespace_from_db(db: Database, namespace: str) -> bool:
     assert namespace != 'default'
-    await db.just_execute(
+    n_deleted = await db.execute_update(
         'DELETE FROM active_namespaces WHERE namespace = %s',
         (namespace,),
     )
+    return n_deleted > 0
 
 
-async def batch_callback_handler(request: web.Request):
-    app = request.app
+async def batch_callback_handler(app: web.Application, batch_id: int, username: str):
     db = app[AppKeys.DB]
-    params = await json_request(request)
-    log.info(f'batch callback {params}')
-    attrs = params.get('attributes')
-    if attrs:
-        target_branch = attrs.get('target_branch')
-        if target_branch:
-            for wb in watched_branches:
-                if wb.branch.short_str() == target_branch:
-                    log.info(f'watched_branch {wb.branch.short_str()} notify batch changed')
+    batch_client = app[AppKeys.BATCH_CLIENT]
+    log.info(f'batch callback for batch {batch_id} from {username}')
 
-                    if 'test' in attrs and params['complete']:
-                        assert 'deploy' not in attrs
-                        assert 'dev' not in attrs
-                        namespace = attrs['namespace']
-                        if DEFAULT_NAMESPACE == 'default':
-                            await remove_namespace_from_db(db, namespace)
+    # What to do depends on the batch's attributes, so read them from Batch rather than trusting the caller.
+    try:
+        batch = await retry_transient_errors(batch_client.get_batch, batch_id)
+    except httpx.ClientResponseError as e:
+        if e.status not in (403, 404):
+            await record_event(
+                db, CIEvent.BATCH_CALLBACK_FAILED, batch_id=batch_id, username=username, message=describe_exception(e)
+            )
+            raise
+        await record_event(
+            db, CIEvent.BATCH_CALLBACK_FAILED, batch_id=batch_id, username=username, message='batch not found'
+        )
+        raise web.HTTPNotFound() from e
+    except Exception as e:
+        await record_event(
+            db, CIEvent.BATCH_CALLBACK_FAILED, batch_id=batch_id, username=username, message=describe_exception(e)
+        )
+        raise
+    status = await batch.last_known_status()
+    if status['user'] != 'ci':
+        log.info(f'ignoring batch callback for batch {batch_id} owned by {status["user"]}')
+        await record_event(
+            db,
+            CIEvent.BATCH_CALLBACK_FAILED,
+            batch_id=batch_id,
+            username=username,
+            message=f'batch is owned by {status["user"]}, not ci',
+        )
+        return
 
-                    await wb.notify_batch_changed(
-                        db, app[AppKeys.BATCH_CLIENT], app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY]
-                    )
+    attrs = batch.attributes
+    target_branch = attrs.get('target_branch')
+    pr = attrs.get('pr')
+    wb = next((wb for wb in watched_branches if wb.branch.short_str() == target_branch), None)
+    await record_event(
+        db,
+        CIEvent.BATCH_CALLBACK_RECEIVED,
+        batch_id=batch_id,
+        username=username,
+        target_branch=target_branch,
+        pr_number=int(pr) if pr is not None and pr.isdigit() else None,
+        message=f'batch {status["state"]}; '
+        + ('notifying watched branch' if wb is not None else 'no matching watched branch'),
+    )
+    if wb is None:
+        return
+
+    log.info(f'watched_branch {wb.branch.short_str()} notify batch changed')
+    if 'test' in attrs and status['complete']:
+        assert 'deploy' not in attrs
+        assert 'dev' not in attrs
+        namespace = attrs['namespace']
+        if DEFAULT_NAMESPACE == 'default' and await remove_namespace_from_db(db, namespace):
+            await record_event(
+                db,
+                CIEvent.NAMESPACE_DELETED,
+                batch_id=batch_id,
+                username=username,
+                target_branch=target_branch,
+                namespace=namespace,
+                message='test batch completed',
+            )
+
+    await wb.notify_batch_changed(db, batch_client, app[AppKeys.GH_CLIENT], app[AppKeys.FROZEN_MERGE_DEPLOY])
 
 
 @routes.get('/api/v1alpha/version')
@@ -882,9 +974,14 @@ async def prod_deploy(request, userdata):
         raise web.HTTPBadRequest(text=f'starting prod deploy failed due to\n{message}') from cause
 
 
-@routes.post('/api/v1alpha/batch_callback')
-async def batch_callback(request: web.Request):
-    await asyncio.shield(batch_callback_handler(request))
+@routes.post(r'/api/v1alpha/batch_callback/{batch_id:\d+}')
+@auth.authenticated_users_only(redirect=False)
+async def batch_callback(request: web.Request, userdata: UserData) -> web.Response:
+    # The batch driver calls this when a ci batch completes; developers may also nudge CI by hand.
+    if userdata['username'] != 'batch' and not userdata['system_permissions'].get(SystemPermission.MANAGE_CI, False):
+        raise web.HTTPUnauthorized()
+    batch_id = int(request.match_info['batch_id'])
+    await asyncio.shield(batch_callback_handler(request.app, batch_id, userdata['username']))
     return web.Response(status=200)
 
 
@@ -1292,6 +1389,7 @@ async def api_watched_branches(request: web.Request, _) -> web.Response:
             'deploy_batch_id': wb.deploy_batch.id if wb.deploy_batch and isinstance(wb.deploy_batch, Batch) else None,
             'n_prs': len(wb.prs) if wb.prs else 0,
             'merge_candidate': wb.merge_candidate.short_str() if wb.merge_candidate else None,
+            'graphql_rate_limit': wb.graphql_rate_limit._asdict() if wb.graphql_rate_limit else None,
         }
         for wb in watched_branches
     ]
@@ -1535,8 +1633,8 @@ async def api_put_namespace(request: web.Request, userdata: UserData) -> web.Res
 async def api_delete_namespace(request: web.Request, userdata: UserData) -> web.Response:
     db = request.app[AppKeys.DB]
     namespace = request.match_info['namespace']
-    await remove_namespace_from_db(db, namespace)
-    await record_event(db, CIEvent.NAMESPACE_DELETED, username=userdata['username'], namespace=namespace)
+    if await remove_namespace_from_db(db, namespace):
+        await record_event(db, CIEvent.NAMESPACE_DELETED, username=userdata['username'], namespace=namespace)
     return web.Response(status=204)
 
 
@@ -1738,6 +1836,18 @@ SELECT frozen_merge_deploy FROM globals;
         message=f'version: {os.environ.get("HAIL_SHA")}\npod: {os.environ.get("HOSTNAME")}',
     )
     app[AppKeys.TASK_MANAGER].ensure_future(periodically_call(3600, cleanup_old_events, app[AppKeys.DB]))
+
+    if GITHUB_WEBHOOK_SECRET is not None:
+        log.info('github webhook signature verification: enabled')
+    elif DEFAULT_NAMESPACE == 'default':
+        log.error('github webhook signature verification: DISABLED')
+        await record_event(
+            app[AppKeys.DB],
+            CIEvent.GITHUB_WEBHOOK_VERIFICATION_DISABLED,
+            message='no webhook secret configured; see dev-docs/services/ci/github-webhook-secret.md',
+        )
+    else:
+        log.warning('github webhook signature verification: DISABLED')
 
     if DEFAULT_NAMESPACE == 'default':
         kubernetes_asyncio.config.load_incluster_config()

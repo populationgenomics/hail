@@ -55,7 +55,7 @@ class NestingDepthSuite {
   def testChildRunsRepeatedly(x: Ref, ir: IR)(implicit ctx: ExecuteContext): Unit =
     assert(NestingDepth(ctx, ir).lookupRef(x) == 1)
 
-  // A child's scopes follow Bindings.get: a scope it drops has depth 0, and a scope it
+  // A child's scopes follow ChildEnv.get: a scope it drops has depth 0, and a scope it
   // creates starts one deeper than eval. `b` is a Block placed in that child.
 
   def testScopesFollowBindings(): IndexedSeq[(IR, Block, Scope, Int)] = {
@@ -89,12 +89,10 @@ class NestingDepthSuite {
       dropped(underAgg, Scope.AGG)(b => StreamAggScan(range, freshName(), b)),
       dropped(underAgg, Scope.AGG)(b => ApplyAggOp(Take(), b)(I32(0))),
       dropped(underScan, Scope.SCAN)(b => ApplyScanOp(Take(), b)(I32(0))),
-      dropped(underScan, Scope.EVAL)(b => RelationalLet(freshName(), b, I32(0))),
     ) ++
       droppedBoth(b => aggFoldIR(I32(0))(acc => acc)((_, _) => b)) ++
       droppedBoth(b => ArrayMaximalIndependentSet(range, Some((freshName(), freshName(), b)))) ++
       droppedBoth(b => cdaIR(range, makestruct(), "test")((_, _) => b)) ++
-      droppedBoth(b => RelationalLet(freshName(), I32(0), b)) ++
       sameKind ++
       created
   }

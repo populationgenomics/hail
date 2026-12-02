@@ -31,6 +31,8 @@ import is.hail.variant.BuiltinLoci.{builtin, tlocus}
 import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 
+import java.util.regex.Pattern
+
 import org.apache.spark.sql.Row
 import org.json4s.Formats
 import org.json4s.jackson.{JsonMethods, Serialization}
@@ -3508,7 +3510,45 @@ class IRSuite {
       filterIR(st)(_ => b) -> ArraySeq(st),
       flatMapIR(sta)(ToStream(_)) -> ArraySeq(sta),
       foldIR(st, I32(0))((_, v) => v) -> ArraySeq(st),
-      StreamFold2(foldIR(st, I32(0))((_, v) => v)) -> ArraySeq(st),
+      StreamFold2(foldIR(st, I32(0))((_, v) => v)) -> ArraySeq(st), {
+        val kv = TStruct("k" -> TInt32, "v" -> TString)
+        val kvs = Ref(freshName(), TStream(kv))
+        val curKey = Ref(freshName(), TStruct("k" -> TInt32))
+        val curVals = Ref(freshName(), TArray(kv))
+        StreamZipJoin(
+          FastSeq(kvs, kvs),
+          FastSeq("k"),
+          curKey.name,
+          curVals.name,
+          MakeTuple.ordered(FastSeq(curKey, curVals)),
+        ) -> ArraySeq(kvs)
+      }, {
+        val kv = TStruct("k" -> TInt32, "v" -> TString)
+        val ctxRef = Ref(freshName(), TInt32)
+        val curKey = Ref(freshName(), TStruct("k" -> TInt32))
+        val curVals = Ref(freshName(), TArray(kv))
+        StreamZipJoinProducers(
+          a,
+          ctxRef.name,
+          MakeStream(FastSeq(MakeStruct(FastSeq("k" -> ctxRef, "v" -> str))), TStream(kv)),
+          FastSeq("k"),
+          curKey.name,
+          curVals.name,
+          MakeTuple.ordered(FastSeq(curKey, curVals)),
+        ) -> ArraySeq(a)
+      }, {
+        val edges = Ref(freshName(), TArray(TTuple(TInt32, TInt32)))
+        val tl = Ref(freshName(), TTuple(TInt32))
+        val tr = Ref(freshName(), TTuple(TInt32))
+        ArrayMaximalIndependentSet(
+          edges,
+          Some((
+            tl.name,
+            tr.name,
+            Cast(GetTupleElement(tl, 0) - GetTupleElement(tr, 0), TFloat64),
+          )),
+        ) -> ArraySeq(edges)
+      },
       streamScanIR(st, I32(0))((_, v) => v) -> ArraySeq(st),
       StreamWhiten(whitenStream, "newChunk", "prevWindow", 1, 1, 1, 1, false) -> ArraySeq(
         whitenStream
@@ -3570,6 +3610,8 @@ class IRSuite {
       AggFilter(True(), I32(0), false) -> (_.createAgg),
       aggExplodeIR(NA(TStream(TInt32)))(_ => I32(0)) -> (_.createAgg),
       AggGroupBy(True(), I32(0), false) -> (_.createAgg),
+      aggArrayPerElement(a, knownLength = Some(I32(2)))((elt, idx) => collect(elt + idx)) ->
+        (_.createAgg.bindAgg(a.name, a.typ)),
       ApplyAggOp(Collect())(I32(0)) -> (_.createAgg),
       ApplyAggOp(CallStats(), I32(2))(call) -> (_.createAgg.bindAgg(
         call.name,
@@ -3680,8 +3722,7 @@ class IRSuite {
         I32(1),
         Str("foo"),
         ETypeValueWriter(TypedCodecSpec(ctx, PInt32(), BufferSpec.default)),
-      ),
-      relationalBindIR(I32(0))(_ => I32(0)), {
+      ), {
         val y = freshName()
         TailLoop(y, IndexedSeq(freshName() -> I32(0)), TInt32, Recur(y, FastSeq(I32(4)), TInt32))
       },
@@ -3781,8 +3822,7 @@ class IRSuite {
           read,
           FastSeq(Interval(IntervalEndpoint(RowSeq(0), -1), IntervalEndpoint(RowSeq(10), 1))),
           keep = false,
-        ),
-        RelationalLetTable(freshName(), I32(0), read), {
+        ), {
           val structs = MakeStream(FastSeq(), TStream(TStruct()))
           val partitioner = RVDPartitioner.empty(TStruct())
           TableGen(
@@ -3932,7 +3972,6 @@ class IRSuite {
           FastSeq(Interval(IntervalEndpoint(RowSeq(0), -1), IntervalEndpoint(RowSeq(10), 1))),
           keep = false,
         ),
-        RelationalLetMatrixTable(freshName(), I32(0), read),
       )
 
       xs.map(x => Array(x))
@@ -3976,6 +4015,29 @@ class IRSuite {
     val x2 = IRParser.parse_value_ir(ctx, s, refMap)
     assert(x2 == x)
   }
+
+  @Test def testParserKeepsEvalAndAggBindingsOfOneNameApart(implicit ctx: ExecuteContext): Unit = {
+    val x = Name("x")
+    val y = Ref(Name("y"), TInt32)
+    val block = Block(
+      FastSeq(
+        Binding(x, Str("a")),
+        Binding(x, I32(1), Scope.AGG),
+        Binding(y.name, Ref(x, TInt32), Scope.AGG),
+      ),
+      maketuple(Ref(x, TString), ApplyAggOp(Collect())(y)),
+    )
+    testValueIRParser(block, BindingEnv.empty[Type].createAgg)
+  }
+
+  def testParserRejects() = ArraySeq(
+    ("(Ref x)", "unbound ref `x`"),
+    ("(Recur f (I32 0))", "unbound loop `f`"),
+  )
+
+  @ParameterizedTest
+  def testParserRejects(src: String, msg: String)(implicit ctx: ExecuteContext): Unit =
+    interceptFatal(Pattern.quote(msg))(IRParser.parse_value_ir(ctx, src))
 
   // A relational writer names the reference genomes it writes, as types do, and reads them back as
   // the reference genomes in scope.
@@ -4113,60 +4175,23 @@ class IRSuite {
     assertEvalsTo(ir, 61L)
   }
 
-  @Test def testRelationalLet(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
+  // EvalRelationalToValue replaces the TableCount with its value where it sits, before the outer
+  // table is lowered
+  @Test def testRelationalToValueInRowExpr(implicit ctx: ExecuteContext): Unit = {
+    implicit val execStrats = ExecStrategy.allRelational
 
-    val ir = relationalBindIR(NA(TInt32))(x => x)
-    assertEvalsTo(ir, null)
-  }
-
-  @Test def testRelationalLetTable(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
-
-    val t = TArray(TStruct("x" -> TInt32))
-    val x = RelationalRef(freshName(), t)
+    val mapped = TableMapRows(
+      TableRange(3, 2),
+      InsertFields(
+        Ref(TableIR.rowName, TStruct("idx" -> TInt32)),
+        FastSeq("n" -> TableCount(TableRange(5, 1))),
+      ),
+    )
     val ir = TableAggregate(
-      RelationalLetTable(
-        x.name,
-        Literal(t, FastSeq(RowSeq(1))),
-        TableParallelize(MakeStruct(FastSeq(
-          "rows" -> x,
-          "global" -> MakeStruct(FastSeq()),
-        ))),
-      ),
-      ApplyAggOp(Count())(),
+      mapped,
+      ApplyAggOp(Sum())(GetField(Ref(TableIR.rowName, mapped.typ.rowType), "n")),
     )
-    assertEvalsTo(ir, 1L)
-  }
-
-  @Test def testRelationalLetMatrixTable(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
-
-    val t = TArray(TStruct("x" -> TInt32))
-    val x = RelationalRef(freshName(), t)
-    val m = CastTableToMatrix(
-      TableMapGlobals(
-        TableMapRows(
-          TableRange(1, 1),
-          InsertFields(
-            Ref(TableIR.rowName, TStruct("idx" -> TInt32)),
-            FastSeq("entries" -> x),
-          ),
-        ),
-        MakeStruct(FastSeq("cols" -> MakeArray(
-          FastSeq(MakeStruct(FastSeq("s" -> I32(0)))),
-          TArray(TStruct("s" -> TInt32)),
-        ))),
-      ),
-      "entries",
-      "cols",
-      FastSeq(),
-    )
-    val ir = MatrixAggregate(
-      RelationalLetMatrixTable(x.name, Literal(t, FastSeq(RowSeq(1))), m),
-      ApplyAggOp(Count())(),
-    )
-    assertEvalsTo(ir, 1L)
+    assertEvalsTo(ir, 15L)
   }
 
   def testRelationalFunctionsSerialize(ctx: ExecuteContext) = Seq[Any](
@@ -4598,6 +4623,60 @@ class IRSuite {
     result.map(_._1).zip(expectedStartsAndEnds).foreach { case (interval, splitterPair) =>
       assert(interval.start.asInstanceOf[Row](0) == splitterPair(0))
       assert(interval.end.asInstanceOf[Row](0) == splitterPair(1))
+    }
+  }
+
+  private def mapChildrenWithEnvBoth(
+    ir: BaseIR
+  )(
+    f: (BaseIR, BindingEnv[Type]) => BaseIR
+  ): Seq[BaseIR] = {
+    val env = BindingEnv.empty[Type]
+    Seq(
+      ir.mapChildrenWithEnv(env)((_, t) => t)(f),
+      ir.mapChildrenWithEnvStackSafe(env)((_, t) => t)((c, e) => StackSafe.done(f(c, e))).run(),
+    )
+  }
+
+  private def mapChildrenWithEnvIRs: Seq[IR] = {
+    val x = Name("x")
+    Seq(
+      MakeStruct(FastSeq("a" -> I32(1), "b" -> I32(2))),
+      Block(FastSeq(Binding(x, I32(1)), Binding(Name("y"), I32(2))), Ref(x, TInt32)),
+    )
+  }
+
+  @Test def mapChildrenWithEnvReturnsNodeWhenNoChildChanges(): Unit =
+    for (ir <- mapChildrenWithEnvIRs)
+      mapChildrenWithEnvBoth(ir)((c, _) => c).foreach(res => assert(res eq ir))
+
+  @Test def mapChildrenWithEnvHoldsEveryNewChild(): Unit =
+    for (ir <- mapChildrenWithEnvIRs) {
+      val children = ir.children.toIndexedSeq
+      val newChildren = children.map(_ => I32(3))
+      val f = (c: BaseIR, _: BindingEnv[Type]) => newChildren(children.indexWhere(_ eq c))
+      mapChildrenWithEnvBoth(ir)(f).foreach { res =>
+        assert(res.children.toIndexedSeq.corresponds(newChildren)(_ eq _))
+      }
+    }
+
+  @Test def mapChildrenWithEnvReadsNewChildTypes(): Unit = {
+    val x = Name("x")
+    val i64s = ToStream(MakeArray(FastSeq(I64(0)), TArray(TInt64)))
+    val irs = Seq(
+      Block(FastSeq(Binding(x, I32(1))), Ref(x, TInt32)),
+      StreamMap(ToStream(MakeArray(FastSeq(I32(0)), TArray(TInt32))), x, Ref(x, TInt32)),
+    )
+    for (ir <- irs) {
+      val seen = mutable.ArrayBuffer.empty[Type]
+      val _ = mapChildrenWithEnvBoth(ir) {
+        case (_: I32, _) => I64(1)
+        case (_: ToStream, _) => i64s
+        case (c, env) =>
+          seen += env.eval.lookup(x)
+          c
+      }
+      assert(seen == Seq(TInt64, TInt64))
     }
   }
 }

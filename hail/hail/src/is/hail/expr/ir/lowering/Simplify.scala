@@ -30,6 +30,11 @@ object Simplify {
       case bmir: BlockMatrixIR => simplifyBlockMatrix(ctx, bmir)
     }
 
+  // Does child i of ir bind name in eval?
+  private[this] def bindsEval(ir: IR, name: Name, i: Int): Boolean =
+    ChildEnv.get(BindingEnv.empty[Unit].createAgg.createScan, ir, i)((_, _) => ())
+      .eval.contains(name)
+
   private[this] def visitNode[T <: BaseIR](
     transform: (ExecuteContext, T) => Option[T],
     post: => (ExecuteContext, T) => T,
@@ -1154,7 +1159,7 @@ object Simplify {
                           .zipWithIndex
                           .forall {
                             case (child: IR, idx) =>
-                              Binds(ir1, name, idx) || allRefsCanBePassedThrough(child)
+                              bindsEval(ir1, name, idx) || allRefsCanBePassedThrough(child)
                             case _ => true
                           }
                     }
@@ -1197,9 +1202,11 @@ object Simplify {
                     )
                   case ta: TableAggregate => ta
                   case ma: MatrixAggregate => ma
-                  case _ => ir1.mapChildrenWithIndex {
-                      case (child: IR, idx) =>
-                        if (Binds(ir1, name, idx)) child else rewrite(child)
+                  case _ =>
+                    ir1.mapChildrenWithEnv(BindingEnv.empty[Unit].createAgg.createScan)((_, _) =>
+                      ()
+                    ) {
+                      case (child: IR, e) => if (e.eval.contains(name)) child else rewrite(child)
                       case (child, _) => child
                     }
                 }
@@ -1406,9 +1413,12 @@ object Simplify {
             Some(TableGetGlobals(c))
 
           case TableMapGlobals(c, newGlobals) =>
-            Some(bindIR(TableGetGlobals(c)) { ref =>
-              Subst(newGlobals, BindingEnv.eval(TableIR.globalName -> ref))
-            })
+            Some(
+              if (ContainsAgg(newGlobals)) TableAggregate(c, newGlobals)
+              else bindIR(TableGetGlobals(c)) { ref =>
+                Subst(newGlobals, BindingEnv.eval(TableIR.globalName -> ref))
+              }
+            )
 
           case TableExplode(c, _) =>
             Some(TableGetGlobals(c))
@@ -1696,7 +1706,7 @@ object Simplify {
 
           case _ =>
             child match {
-              case TableMapGlobals(inner, ng1) =>
+              case TableMapGlobals(inner, ng1) if !ContainsAgg(newGlobals) =>
                 Some(TableMapGlobals(
                   inner,
                   bindIR(ng1)(uid =>
@@ -1844,7 +1854,7 @@ object Simplify {
               else child
             )
 
-          case TableMapGlobals(c, newGlobals) =>
+          case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
             Some(TableMapGlobals(TableHead(c, n), newGlobals))
 
           case TableOrderBy(c, sortFields) // FIXME: https://github.com/hail-is/hail/issues/6234
@@ -1885,7 +1895,7 @@ object Simplify {
           case TableRepartition(c, nPar, shuffle) =>
             Some(TableRepartition(TableTail(c, n), nPar, shuffle))
 
-          case TableMapGlobals(c, newGlobals) =>
+          case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
             Some(TableMapGlobals(TableTail(c, n), newGlobals))
 
           case _ => None
@@ -1982,10 +1992,10 @@ object Simplify {
                 newRow,
               ))
 
-            case TableMapGlobals(c, newRow) =>
+            case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
               Some(TableMapGlobals(
                 TableFilterIntervals(c, intervals, keep),
-                newRow,
+                newGlobals,
               ))
 
             case TableRename(c, rowMap, globalMap) =>

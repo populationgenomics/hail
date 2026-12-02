@@ -12,7 +12,7 @@ import is.hail.expr.ir.TestUtils._
 import is.hail.expr.ir.analyses.PartitionCounts
 import is.hail.expr.ir.defs._
 import is.hail.expr.ir.lowering.{
-  DArrayLowering, ExecuteRelational, LowerTableIR, LoweringAnalyses, Optimize,
+  DArrayLowering, ExecuteRelational, LowerTableIR, LoweringContext, Optimize,
 }
 import is.hail.methods.{ForceCountTable, NPartitionsTable}
 import is.hail.rvd.RVDPartitioner
@@ -72,6 +72,26 @@ class TableIRSuite {
 
     assertEvalsTo(TableCollect(read), RowSeq(expectedRows, expectedGlobals))
     assertEvalsTo(TableCollect(droppedRows), RowSeq(FastSeq(), expectedGlobals))
+  }
+
+  @Test def testReadOfUncommittedPathFails(implicit ctx: ExecuteContext): Unit = {
+    val path = ctx.createTmpPath("test-read-uncommitted", "ht")
+    ctx.fs.mkDir(path)
+    ctx.fs.touch(s"$path/metadata.json.gz")
+
+    interceptFatal("write failed: file not found: .*/_SUCCESS") {
+      TableIR.read(ctx.fs, ctx.references, path)
+    }
+  }
+
+  @Test def testReadOfManifestRootPassesCommitCheck(implicit ctx: ExecuteContext): Unit = {
+    val path = ctx.createTmpPath("test-read-manifest-root", "ht")
+    ctx.fs.mkDir(path)
+    ctx.fs.touch(s"$path/manifest.json")
+
+    // The native reader cannot read this stub, but it must not be reported as a failed write.
+    val failure = intercept[Exception](TableIR.read(ctx.fs, ctx.references, path))
+    assert(!failure.getMessage.contains("write failed"), failure.getMessage)
   }
 
   @Test def testCountRead(implicit ctx: ExecuteContext): Unit = {
@@ -802,6 +822,24 @@ class TableIRSuite {
     )
   }
 
+  def testHeadAndTailRunChildLetsOnce(): ArraySeq[TableIR] = {
+    val mapped = TableRange(10, 3).mapGlobals((_, _) => makestruct("n" -> ApplyAggOp(Count())()))
+    ArraySeq(TableHead(mapped, 3L), TableTail(mapped, 3L))
+  }
+
+  @ParameterizedTest
+  def testHeadAndTailRunChildLetsOnce(ir: TableIR)(implicit ctx: ExecuteContext): Unit = {
+    val stage = LowerTableIR.applyTable(ir, DArrayLowering.All, LoweringContext(ctx, ir))
+
+    val jobs =
+      stage.letBindings.flatMap { case (_, v) =>
+        IRTraversal.preOrder(v).filter(_.isInstanceOf[CollectDistributedArray])
+      }
+
+    assert(jobs.isEmpty)
+    assertEvalsTo(collect(ir).get("global"), RowSeq(10L))
+  }
+
   @Test def testTableHead(implicit ctx: ExecuteContext): Unit = {
     val t = TStruct(
       "rows" -> TArray(TStruct("a" -> TInt32, "b" -> TString)),
@@ -961,11 +999,76 @@ class TableIRSuite {
     )
   }
 
+  def testTableMapGlobalsAggregation(implicit ctx: ExecuteContext) = {
+    def count = ApplyAggOp(Count())()
+    val rows = FastSeq(0 until 5: _*).map(RowSeq(_))
+
+    val tt = TableType(
+      rowType = TStruct("field1" -> TString, "field2" -> TInt32),
+      key = FastSeq("field1", "field2"),
+      globalType = TStruct.empty,
+    )
+    val data = FastSeq(RowSeq("A", 1), RowSeq("A", 2), RowSeq("B", 1))
+    val rdd = ctx.backend.asSpark.sc.parallelize(data)
+    val base = TableLiteral(TableValue(ctx, tt.rowType, tt.key, rdd), ctx.theHailClassLoader)
+    // keyed by field1, but its RVD is keyed by field1 and field2
+    val prefixKeyed =
+      TableLiteral(tt.copy(key = FastSeq("field1")), base.rvd, base.enc, base.encodedGlobals)
+
+    FastSeq(
+      (
+        TableRange(5, 2)
+          .mapGlobals((_, row) => makestruct("sum" -> ApplyAggOp(Sum())(row.get("idx").toL)))
+          .keyBy(FastSeq())
+          .collect,
+        RowSeq(rows, RowSeq(10L)),
+      ),
+      (
+        TableDistinct(prefixKeyed.mapGlobals((_, _) => makestruct("n" -> count)))
+          .keyBy(FastSeq())
+          .collect,
+        RowSeq(FastSeq(RowSeq("A", 1), RowSeq("B", 1)), RowSeq(3L)),
+      ),
+      (
+        TableRange(5, 2)
+          .mapGlobals((_, _) =>
+            If(count > I64(0), makestruct("n" -> count), NA(TStruct("n" -> TInt64)))
+          )
+          .keyBy(FastSeq())
+          .collect,
+        RowSeq(rows, RowSeq(5L)),
+      ),
+    )
+  }
+
+  @ParameterizedTest
+  def testTableMapGlobalsAggregation(ir: IR, expected: Row)(implicit ctx: ExecuteContext): Unit =
+    assertEvalsTo(ir, expected)
+
+  @Test def testTableMapGlobalsOptionalTypeExecuteRelational(implicit ctx: ExecuteContext): Unit = {
+    def count = ApplyAggOp(Count())()
+    val table = TableRange(5, 2).mapGlobals((_, _) =>
+      If(count > I64(0), makestruct("n" -> count), NA(TStruct("n" -> TInt64)))
+    )
+    val value = ExecuteRelational(LoweringContext(ctx, table), table).asTableValue(ctx)
+    assert(value.globals.safeJavaValue == Row(5L))
+  }
+
+  @Test def testTableMapGlobalsKeepsRVDExecuteRelational(implicit ctx: ExecuteContext): Unit = {
+    val range = TableRange(5, 2)
+    val child = ExecuteRelational(LoweringContext(ctx, range), range).asTableValue(ctx)
+    val table = TableLiteral(child, ctx.theHailClassLoader)
+      .mapGlobals((_, _) => makestruct("n" -> I32(1)))
+    val mapped = ExecuteRelational(LoweringContext(ctx, table), table).asTableValue(ctx)
+    assert(mapped.rvd eq child.rvd)
+    assert(mapped.globals.safeJavaValue == Row(1))
+  }
+
   @Test def testTableWrite(implicit ctx: ExecuteContext): Unit = {
     val table = TableRange(5, 4)
     val path = ctx.createTmpPath("test-table-write", "ht")
     Interpret[Unit](ctx, TableWrite(table, TableNativeWriter(path)))
-    val before = ExecuteRelational(ctx, table).asTableValue(ctx)
+    val before = ExecuteRelational(LoweringContext(ctx, table), table).asTableValue(ctx)
     val read = TableIR.read(ctx.fs, ctx.references, path, requestedType = Some(table.typ))
     assert(read.isDistinctlyKeyed)
     val after = unoptimized(Interpret(read, _))
@@ -1435,8 +1538,8 @@ class TableIRSuite {
             FastSeq("interval"),
           )
 
-          val leftTV = ExecuteRelational(ctx, left).asTableValue(ctx)
-          val rightTV = ExecuteRelational(ctx, right).asTableValue(ctx)
+          val leftTV = ExecuteRelational(LoweringContext(ctx, left), left).asTableValue(ctx)
+          val rightTV = ExecuteRelational(LoweringContext(ctx, right), right).asTableValue(ctx)
           val rightPointType =
             rightTV.rvd.rowPType.fieldType("interval").asInstanceOf[PInterval].pointType
           assert(rightPointType.isInstanceOf[PCanonicalLocus], rightPointType)
@@ -1739,8 +1842,7 @@ class TableIRSuite {
       )),
     )
     val optimized = Optimize(ctx, irToLower)
-    val analyses = LoweringAnalyses.apply(optimized, ctx)
-    LowerTableIR(optimized, DArrayLowering.All, ctx, analyses): Unit
+    LowerTableIR(optimized, DArrayLowering.All, LoweringContext(ctx, optimized)): Unit
   }
 
   @Test def testTableMapPartitions(implicit ctx: ExecuteContext): Unit = {

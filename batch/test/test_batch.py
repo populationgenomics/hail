@@ -967,9 +967,9 @@ def test_authorized_users_only():
         (session.get, '/api/v1alpha/batches/0/jobs/0', 401),
         (session.get, '/api/v1alpha/batches/0/jobs/0/log', 401),
         (session.get, '/api/v1alpha/batches/0/jobs/0/resource_usage', 401),
+        (session.get, '/api/v1alpha/batches/0/jobs/0/preemption_costs', 401),
         (session.get, '/api/v1alpha/batches/0/jobs/0/jvm_profile', 401),
-        (session.get, '/api/v1alpha/batches/0/timing', 401),
-        (session.get, '/api/v1alpha/batches/0/job_graph', 401),
+        (session.get, '/api/v2alpha/batches/0/job-list', 401),
         (session.get, '/api/v1alpha/batches', 401),
         (session.post, '/api/v1alpha/batches/create', 401),
         (session.post, '/api/v1alpha/batches/0/jobs/create', 401),
@@ -1293,6 +1293,58 @@ curl -fsSL -m 5 $OTHER_IP
     assert status['state'] == 'Failed', str((status, b.debug_info()))
     job_log = j.log()
     assert "Connection timed out" in job_log['main'], str((job_log, b.debug_info()))
+
+
+@skip_in_azure
+def test_cannot_contact_any_worker_api(client: BatchClient):
+    # Jobs aren't told their worker's IP, so scan the worker subnet (the /20 holding the internal
+    # gateway) for worker APIs. This covers the job's own worker as well as the others.
+    script = r"""
+IP=$(getent hosts internal.hail | awk '{ print $1 }')
+if ! [[ $IP =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "internal.hail did not resolve to an IPv4 address: '$IP'"
+    exit 1
+fi
+IFS=. read -r A B C _ <<< "$IP"
+BASE=$((C & ~15))
+for c in $(seq $BASE $((BASE + 15))); do
+    for d in $(seq 1 254); do echo "$A.$B.$c.$d"; done
+done | xargs -P 256 -I{} curl -q -s -o /dev/null -m 2 'http://{}:5000/healthcheck' \
+    -w 'responded: %{url_effective} (HTTP %{http_code})\n' \
+    | tee /tmp/probes | grep -v '(HTTP 000)$'
+echo "scanned $A.$B.$BASE.0/20: $(grep -c "" /tmp/probes) addresses probed"
+"""
+    b = create_batch(client)
+    j = b.create_job(os.environ['HAIL_CURL_IMAGE'], ['/bin/bash', '-c', script], regions=['us-central1'])
+    b.submit()
+    status = j.wait()
+    assert status['state'] == 'Success', str((status, b.debug_info()))
+    job_log = j.log()['main']
+    # 16 x 254 addresses: guards against a scan that silently probed nothing
+    assert ': 4064 addresses probed' in job_log, str((job_log, b.debug_info()))
+    assert 'responded: ' not in job_log, str((job_log, b.debug_info()))
+
+
+@skip_in_azure
+def test_can_only_contact_internal_gateway_http_port(client: BatchClient):
+    b = create_batch(client)
+    script = """
+set -x
+INTERNAL_GATEWAY_IP=$(getent hosts internal.hail | awk '{ print $1 }')
+# -q skips the image's .curlrc, whose --fail would turn the gateway's 404 for / into an error
+curl -q -sS -o /dev/null -m 5 "http://$INTERNAL_GATEWAY_IP:80/"
+echo "http exit code: $?"
+curl -q -sS -k -o /dev/null -m 5 "https://$INTERNAL_GATEWAY_IP:443/"
+echo "https exit code: $?"
+"""
+    j = b.create_job(os.environ['HAIL_CURL_IMAGE'], ['/bin/bash', '-c', script])
+    b.submit()
+    status = j.wait()
+    assert status['state'] == 'Success', str((status, b.debug_info()))
+    job_log = j.log()['main']
+    assert 'http exit code: 0' in job_log, str((job_log, b.debug_info()))
+    # 28 is curl's timeout exit code: the port is dropped rather than refused
+    assert 'https exit code: 28' in job_log, str((job_log, b.debug_info()))
 
 
 @skip_in_azure
@@ -2418,6 +2470,17 @@ async def test_submitting_more_jobs_than_update_allocated_fails(async_client: Ai
         await b.cancel()
 
 
+async def test_finished_nonpreemptible_job_has_no_preemption_costs(async_client: AioBatchClient):
+    # Only checks the route is wired up; test_preemption_costs_db.py covers the costs themselves.
+    b = create_batch(async_client)
+    j = b.create_job(DOCKER_ROOT_IMAGE, ['true'], resources={'preemptible': False})
+    await b.submit()
+    status = await j.wait()
+    assert status['state'] == 'Success', str((status, await b.debug_info()))
+    resp = await async_client._get(f'/api/v1alpha/batches/{b.id}/jobs/{j.job_id}/preemption_costs')
+    assert await resp.json() == {'retried_attempts_cost': None, 'projected_nonpreemptible_cost': None}
+
+
 def test_billing_propogates_upwards(client: BatchClient):
     b = create_batch(client)
     jg = b.create_job_group()
@@ -2436,3 +2499,72 @@ def test_billing_propogates_upwards(client: BatchClient):
     for jg in job_groups:
         status = jg.status()
         assert j_status['cost_breakdown'] == status['cost_breakdown'], str((jg.debug_info(), j_status))
+
+
+async def test_job_list(async_client: AioBatchClient):
+    b = create_batch(async_client)
+    j_ok = b.create_job(DOCKER_ROOT_IMAGE, ['true'])
+    jg = b.create_job_group(attributes={'name': 'inner'})
+    j_bad = jg.create_job(DOCKER_ROOT_IMAGE, ['false'], attributes={'name': 'failing'})
+    await b.submit()
+    await b.wait()
+
+    async def job_list(**params):
+        resp = await async_client._get(f'/api/v2alpha/batches/{b.id}/job-list', params=params)
+        return await resp.json()
+
+    resp = await job_list(job_group_ids='0', recursive='true', include='exit_code,start_time,end_time,total_jobs')
+    jobs = {j['job_id']: j for j in resp['jobs']}
+    assert set(jobs) == {j_ok.job_id, j_bad.job_id}, str(resp)
+    assert (jobs[j_ok.job_id]['state'], jobs[j_ok.job_id]['exit_code']) == ('Success', 0)
+    assert (jobs[j_bad.job_id]['state'], jobs[j_bad.job_id]['exit_code'], jobs[j_bad.job_id]['name']) == (
+        'Failed',
+        1,
+        'failing',
+    )
+    assert all(j['end_time'] >= j['start_time'] for j in resp['jobs'])
+    assert resp['pagination']['total_jobs'] == 2
+    assert resp['pagination']['page_end_reason'] == 'boundary'
+
+    failed = orjson.dumps({'field': 'state', 'op': 'in', 'value': ['Failed', 'Error']}).decode()
+    resp = await job_list(job_group_ids='0', recursive='true', filter=failed)
+    assert [j['job_id'] for j in resp['jobs']] == [j_bad.job_id]
+
+    resp = await job_list(job_group_ids=str(jg.job_group_id))
+    assert [j['job_id'] for j in resp['jobs']] == [j_bad.job_id]
+
+
+async def test_job_list_filter_fits_the_request_line(async_client: AioBatchClient):
+    b = create_batch(async_client)
+    b.create_job(DOCKER_ROOT_IMAGE, ['true'])
+    await b.submit()
+
+    def filter_of(n_bytes: int) -> str:
+        # a character that percent-encodes to three bytes, as badly as JSON can encode
+        prefix, suffix = '{"field":"name","op":"contains","value":"', '"}'
+        pad = '%' * n_bytes
+        s = prefix + pad[: n_bytes - len(prefix) - len(suffix)] + suffix
+        assert len(s.encode('utf-8')) == n_bytes
+        return s
+
+    # every other parameter at its longest
+    params = {
+        'job_group_ids': ','.join(['2147483647'] * 10),
+        'recursive': 'false',
+        'scan_direction': 'backward',
+        'scan_start_job_id': '2147483647',
+        'limit': '1000',
+        'max_scan_size': '50000',
+        'include': 'start_time,end_time,latest_attempt_duration,exit_code,attempts,attempts.cost_per_hour,'
+        'parent_ids,cost,total_jobs',
+    }
+    path = f'/api/v2alpha/batches/{b.id}/job-list'
+
+    # reaches the handler, which rejects the made-up groups, rather than aiohttp rejecting the request line
+    with pytest.raises(httpx.ClientResponseError) as e:
+        await async_client._get(path, params={**params, 'filter': filter_of(2048)})
+    assert e.value.status == 404, str(e.value)
+
+    with pytest.raises(httpx.ClientResponseError) as e:
+        await async_client._get(path, params={**params, 'filter': filter_of(2049)})
+    assert e.value.status == 400 and 'bytes' in str(e.value), str(e.value)

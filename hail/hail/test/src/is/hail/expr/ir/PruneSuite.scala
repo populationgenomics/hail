@@ -8,14 +8,13 @@ import is.hail.expr.Nat
 import is.hail.expr.ir.PruneDeadFields.TypeState
 import is.hail.expr.ir.defs._
 import is.hail.expr.ir.implicits.forTesting._
-import is.hail.expr.ir.lowering.ExecuteRelational
+import is.hail.expr.ir.lowering.{ExecuteRelational, LoweringContext}
 import is.hail.methods.{ForceCountMatrixTable, ForceCountTable}
 import is.hail.rvd.RVD
 import is.hail.types._
 import is.hail.types.virtual._
 
 import scala.collection.immutable.ArraySeq
-import scala.collection.mutable
 
 import org.json4s.JValue
 import org.junit.jupiter.api.Test
@@ -138,9 +137,8 @@ class PruneSuite {
     )
   }
 
-  def tab(implicit ctx: ExecuteContext) = TableLiteral(
-    ExecuteRelational(
-      ctx,
+  def tab(implicit ctx: ExecuteContext) = {
+    val keyed =
       TableKeyBy(
         TableParallelize(
           Literal(
@@ -169,10 +167,13 @@ class PruneSuite {
         ),
         FastSeq("3"),
         false,
-      ),
-    ).asTableValue(ctx),
-    ctx.theHailClassLoader,
-  )
+      )
+
+    TableLiteral(
+      ExecuteRelational(LoweringContext(ctx, keyed), keyed).asTableValue(ctx),
+      ctx.theHailClassLoader,
+    )
+  }
 
   def tr(implicit ctx: ExecuteContext) = TableRead(
     tab.typ,
@@ -487,6 +488,20 @@ class PruneSuite {
       subsetTable(tmg.typ, "global.foo"),
       ArraySeq(subsetTable(tab.typ, "global.g1"), null),
     )
+  }
+
+  def testTableMapGlobalsAggregationMemo() = FastSeq(false, true)
+
+  // PrevNonnull depends on row order, so the child keeps its key even when the output drops it
+  @ParameterizedTest
+  def testTableMapGlobalsAggregationMemo(dropKey: Boolean)(implicit ctx: ExecuteContext): Unit = {
+    val tmg = tab.mapGlobals((_, _) =>
+      makestruct("foo" -> ApplyAggOp(PrevNonnull())(tableRefBoolean(tab.typ, "row.2")))
+    )
+    val requested =
+      if (dropKey) subsetTable(tmg.typ, "global.foo", "NO_KEY")
+      else subsetTable(tmg.typ, "global.foo")
+    checkMemo(tmg, requested, ArraySeq(subsetTable(tab.typ, "row.2"), null))
   }
 
   @Test def testMatrixColsTableMemo(implicit ctx: ExecuteContext): Unit = {
@@ -1261,15 +1276,6 @@ class PruneSuite {
       ArraySeq(subsetMatrixTable(mat.typ, "global.g1", "NO_COL_KEY"), null),
     )
 
-  @Test def testPipelineLetMemo(implicit ctx: ExecuteContext): Unit = {
-    val t = TStruct("a" -> TInt32)
-    checkMemo(
-      relationalBindIR(NA(t))(x => x),
-      TStruct.empty,
-      ArraySeq(TStruct.empty, TStruct.empty),
-    )
-  }
-
   @Test def testTableFilterRebuild(implicit ctx: ExecuteContext): Unit = {
     checkRebuild(
       TableFilter(tr, tableRefBoolean(tr.typ, "row.2")),
@@ -1323,6 +1329,25 @@ class PruneSuite {
         TypeCheck(ctx, tmg.newGlobals, PruneDeadFields.relationalTypeToEnv(tmg.child.typ))
         tmg.child.typ == subsetTable(tr.typ, "global.g1")
       },
+    )
+  }
+
+  def testTableMapGlobalsAggregationRebuild() = FastSeq(false, true)
+
+  @ParameterizedTest
+  def testTableMapGlobalsAggregationRebuild(dropKey: Boolean)(implicit ctx: ExecuteContext)
+    : Unit = {
+    val tmg = tr.mapGlobals((_, _) =>
+      makestruct("foo" -> ApplyAggOp(PrevNonnull())(tableRefBoolean(tr.typ, "row.2")))
+    )
+    val requested =
+      if (dropKey) subsetTable(tmg.typ, "global.foo", "NO_KEY")
+      else subsetTable(tmg.typ, "global.foo")
+    checkRebuild(
+      tmg,
+      requested,
+      (_: BaseIR, r: BaseIR) =>
+        r.asInstanceOf[TableMapGlobals].child.typ == subsetTable(tr.typ, "row.2"),
     )
   }
 
@@ -1990,43 +2015,6 @@ class PruneSuite {
     )
   }
 
-  @Test def testPipelineLetRebuild(implicit ctx: ExecuteContext): Unit = {
-    val t = TStruct("a" -> TInt32)
-    val foo = freshName()
-    checkRebuild(
-      RelationalLet(foo, NA(t), RelationalRef(foo, t)),
-      TStruct.empty,
-      (_: BaseIR, r: BaseIR) =>
-        r.asInstanceOf[RelationalLet].body == RelationalRef(foo, TStruct.empty),
-    )
-  }
-
-  @Test def testPipelineLetTableRebuild(implicit ctx: ExecuteContext): Unit = {
-    val t = TStruct("a" -> TInt32)
-    val foo = freshName()
-    checkRebuild(
-      RelationalLetTable(foo, NA(t), TableMapGlobals(tab, RelationalRef(foo, t))),
-      tab.typ.copy(globalType = TStruct.empty),
-      (_: BaseIR, r: BaseIR) =>
-        r.asInstanceOf[RelationalLetTable].body.asInstanceOf[
-          TableMapGlobals
-        ].newGlobals == RelationalRef(foo, TStruct.empty),
-    )
-  }
-
-  @Test def testPipelineLetMatrixTableRebuild(implicit ctx: ExecuteContext): Unit = {
-    val t = TStruct("a" -> TInt32)
-    val foo = freshName()
-    checkRebuild(
-      RelationalLetMatrixTable(foo, NA(t), MatrixMapGlobals(mat, RelationalRef(foo, t))),
-      mat.typ.copy(globalType = TStruct.empty),
-      (_: BaseIR, r: BaseIR) =>
-        r.asInstanceOf[RelationalLetMatrixTable].body.asInstanceOf[
-          MatrixMapGlobals
-        ].newGlobals == RelationalRef(foo, TStruct.empty),
-    )
-  }
-
   @Test def testIfUnification(implicit ctx: ExecuteContext): Unit = {
     val pred = False()
     val t = TStruct("a" -> TInt32, "b" -> TInt32)
@@ -2045,7 +2033,7 @@ class PruneSuite {
       ctx,
       ifIR,
       BindingEnv.empty[Type].bindEval(freshName(), t),
-      PruneDeadFields.RebuildMutableState(memo, mutable.HashMap.empty),
+      PruneDeadFields.RebuildMutableState(memo),
     ): Unit
   }
 

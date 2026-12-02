@@ -2,7 +2,7 @@ import asyncio
 import logging
 import random
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 import prometheus_client as pc
 import sortedcontainers
@@ -24,6 +24,7 @@ from ...batch_format_version import BatchFormatVersion
 from ...globals import INSTANCE_VERSION
 from ...inst_coll_config import PoolConfig
 from ...utils import ExceededSharesCounter, regions_bits_rep_to_regions
+from ..exceptions import RegionsNotSupportedError
 from ..instance import Instance
 from ..job import mark_job_errored, schedule_job
 from ..resource_manager import CloudResourceManager
@@ -217,12 +218,13 @@ WHERE removed = 0 AND inst_coll = %s;
     async def create_instance(
         self,
         cores: int,
+        machine_type: str,
+        local_ssd_data_disk: bool,
         data_disk_size_gb: int,
         regions: List[str],
         max_idle_time_msecs: int,
     ):
-        machine_type = self.resource_manager.machine_type(cores, self.worker_type, self.worker_local_ssd_data_disk)
-        _, _ = await self._create_instance(
+        await self._create_instance(
             app=self.app,
             cores=cores,
             machine_type=machine_type,
@@ -230,9 +232,40 @@ WHERE removed = 0 AND inst_coll = %s;
             regions=regions,
             preemptible=self.preemptible,
             max_idle_time_msecs=max_idle_time_msecs,
-            local_ssd_data_disk=self.worker_local_ssd_data_disk,
+            local_ssd_data_disk=local_ssd_data_disk,
             data_disk_size_gb=data_disk_size_gb,
             boot_disk_size_gb=self.boot_disk_size_gb,
+        )
+
+    async def create_autoscaled_instance(self, regions: List[str]):
+        """Create an instance to meet ready jobs' demand: on the resource manager's rollout machine
+        type when it gives one, and on the pool's own machine type otherwise."""
+        max_idle_time_msecs = self.worker_max_idle_time_secs * 1000
+        rollout_machine_type = self.resource_manager.rollout_machine_type(self.worker_cores, self.worker_type)
+        if rollout_machine_type is not None:
+            try:
+                await self.create_instance(
+                    cores=self.worker_cores,
+                    machine_type=rollout_machine_type,
+                    local_ssd_data_disk=False,
+                    data_disk_size_gb=self.data_disk_size_gb,
+                    regions=regions,
+                    max_idle_time_msecs=max_idle_time_msecs,
+                )
+                return
+            except RegionsNotSupportedError:
+                # Nothing has been created yet, so fall through to the pool's own machine type.
+                log.info(f'{rollout_machine_type} is not offered in regions {regions}; using the pool machine type')
+
+        await self.create_instance(
+            cores=self.worker_cores,
+            machine_type=self.resource_manager.machine_type(
+                self.worker_cores, self.worker_type, self.worker_local_ssd_data_disk
+            ),
+            local_ssd_data_disk=self.worker_local_ssd_data_disk,
+            data_disk_size_gb=self.data_disk_size_gb,
+            regions=regions,
+            max_idle_time_msecs=max_idle_time_msecs,
         )
 
     def compute_n_instances_needed(
@@ -254,26 +287,11 @@ WHERE removed = 0 AND inst_coll = %s;
         )
         return max(0, instances_needed)
 
-    async def _create_instances(
-        self,
-        n_instances: int,
-        cores: int,
-        data_disk_size_gb: int,
-        regions: List[str],
-        max_idle_time_msecs: int,
-    ):
+    async def _create_instances(self, n_instances: int, create_instance: Callable[[], Awaitable[None]]):
         if n_instances > 0:
             log.info(f'creating {n_instances} new instances')
             # parallelism will be bounded by thread pool
-            await asyncio.gather(*[
-                self.create_instance(
-                    cores=cores,
-                    data_disk_size_gb=data_disk_size_gb,
-                    regions=regions,
-                    max_idle_time_msecs=max_idle_time_msecs,
-                )
-                for _ in range(n_instances)
-            ])
+            await asyncio.gather(*[create_instance() for _ in range(n_instances)])
 
     async def create_instances_from_ready_cores(
         self, ready_cores_mcpu: int, regions: List[str], remaining_max_new_instances_per_autoscaler_loop: int
@@ -283,13 +301,7 @@ WHERE removed = 0 AND inst_coll = %s;
             remaining_max_new_instances_per_autoscaler_loop,
         )
 
-        await self._create_instances(
-            instances_needed,
-            self.worker_cores,
-            self.data_disk_size_gb,
-            regions,
-            max_idle_time_msecs=self.worker_max_idle_time_secs * 1000,
-        )
+        await self._create_instances(instances_needed, lambda: self.create_autoscaled_instance(regions))
         return instances_needed
 
     async def regions_to_ready_cores_mcpu_from_estimated_job_queue(self) -> List[Tuple[List[str], int]]:
@@ -467,12 +479,20 @@ GROUP BY user;
                 300,  # 20 queries/s; our GCE long-run quota
             )
             if n_standing_instances_to_provision > 0:
+                # Standing instances keep the pool's own machine type: they are few and long-lived.
+                standing_machine_type = self.resource_manager.machine_type(
+                    self.standing_worker_cores, self.worker_type, self.worker_local_ssd_data_disk
+                )
                 await self._create_instances(
-                    n_instances=n_standing_instances_to_provision,
-                    cores=self.standing_worker_cores,
-                    data_disk_size_gb=self.data_disk_size_standing_gb,
-                    regions=self.all_supported_regions,
-                    max_idle_time_msecs=self.standing_worker_max_idle_time_secs * 1000,
+                    n_standing_instances_to_provision,
+                    lambda: self.create_instance(
+                        cores=self.standing_worker_cores,
+                        machine_type=standing_machine_type,
+                        local_ssd_data_disk=self.worker_local_ssd_data_disk,
+                        data_disk_size_gb=self.data_disk_size_standing_gb,
+                        regions=self.all_supported_regions,
+                        max_idle_time_msecs=self.standing_worker_max_idle_time_secs * 1000,
+                    ),
                 )
 
         log.info(
@@ -590,6 +610,69 @@ HAVING n_ready_jobs + n_running_jobs > 0;
         result = dict(sorted(result.items(), key=lambda item: item[1]['allocated_cores_mcpu'], reverse=True))
         return result
 
+    async def _user_runnable_jobs(self, user):
+        async for job_group in self.db.select_and_fetchall(
+            """
+SELECT job_groups.batch_id, job_groups.job_group_id, t.cancelled IS NOT NULL AS cancelled, userdata, job_groups.user, format_version
+FROM job_groups
+LEFT JOIN batches ON job_groups.batch_id = batches.id
+LEFT JOIN LATERAL (
+  SELECT 1 AS cancelled
+  FROM job_group_self_and_ancestors
+  INNER JOIN job_groups_cancelled
+    ON job_group_self_and_ancestors.batch_id = job_groups_cancelled.id AND
+      job_group_self_and_ancestors.ancestor_id = job_groups_cancelled.job_group_id
+  WHERE job_groups.batch_id = job_group_self_and_ancestors.batch_id AND
+    job_groups.job_group_id = job_group_self_and_ancestors.job_group_id
+) AS t ON TRUE
+WHERE job_groups.user = %s AND job_groups.`state` = 'running'
+ORDER BY job_groups.batch_id, job_groups.job_group_id;
+""",
+            (user,),
+            "user_runnable_jobs__select_running_batches",
+        ):
+            async for record in self.db.select_and_fetchall(
+                """
+SELECT jobs.job_id, spec, cores_mcpu, regions_bits_rep, time_ready, job_group_id, n_max_attempts, count(attempts.job_id) AS n_prior_attempts
+FROM jobs FORCE INDEX(jobs_batch_id_ic_state_ar_n_regions_bits_rep_job_group_id)
+LEFT JOIN jobs_telemetry ON jobs.batch_id = jobs_telemetry.batch_id AND jobs.job_id = jobs_telemetry.job_id
+LEFT JOIN attempts ON jobs.batch_id = attempts.batch_id AND jobs.job_id = attempts.job_id
+WHERE jobs.batch_id = %s AND job_group_id = %s AND inst_coll = %s AND jobs.state = 'Ready' AND always_run = 1
+GROUP BY jobs.job_id, jobs.batch_id
+ORDER BY jobs.batch_id, jobs.job_group_id, inst_coll, state, always_run, -n_regions DESC, regions_bits_rep, jobs.job_id
+LIMIT 300;
+""",
+                (job_group['batch_id'], job_group['job_group_id'], self.pool.name),
+                "user_runnable_jobs__select_ready_always_run_jobs",
+            ):
+                record['batch_id'] = job_group['batch_id']
+                record['job_group_id'] = job_group['job_group_id']
+                record['userdata'] = job_group['userdata']
+                record['user'] = job_group['user']
+                record['format_version'] = job_group['format_version']
+                yield record
+            if not job_group['cancelled']:
+                async for record in self.db.select_and_fetchall(
+                    """
+SELECT jobs.job_id, spec, cores_mcpu, regions_bits_rep, time_ready, job_group_id, n_max_attempts, count(attempts.attempt_id) AS n_prior_attempts
+FROM jobs FORCE INDEX(jobs_batch_id_ic_state_ar_n_regions_bits_rep_job_id)
+LEFT JOIN jobs_telemetry ON jobs.batch_id = jobs_telemetry.batch_id AND jobs.job_id = jobs_telemetry.job_id
+LEFT JOIN attempts ON jobs.batch_id = attempts.batch_id AND jobs.job_id = attempts.job_id
+WHERE jobs.batch_id = %s AND job_group_id = %s AND inst_coll = %s AND jobs.state = 'Ready' AND always_run = 0 AND cancelled = 0
+GROUP BY jobs.batch_id, inst_coll, state, always_run, n_regions, regions_bits_rep, jobs.job_id
+ORDER BY jobs.batch_id, inst_coll, state, always_run, n_regions, regions_bits_rep, jobs.job_id
+LIMIT 300;
+""",
+                    (job_group['batch_id'], job_group['job_group_id'], self.pool.name),
+                    "user_runnable_jobs__select_ready_jobs_batch_not_cancelled",
+                ):
+                    record['batch_id'] = job_group['batch_id']
+                    record['job_group_id'] = job_group['job_group_id']
+                    record['userdata'] = job_group['userdata']
+                    record['user'] = job_group['user']
+                    record['format_version'] = job_group['format_version']
+                    yield record
+
     async def schedule_loop_body(self):
         if self.app['frozen']:
             log.info(f'not scheduling any jobs for {self.pool}; batch is frozen')
@@ -621,69 +704,6 @@ HAVING n_ready_jobs + n_running_jobs > 0;
             for user, resources in user_resources.items()
         }
 
-        async def user_runnable_jobs(user):
-            async for job_group in self.db.select_and_fetchall(
-                """
-SELECT job_groups.batch_id, job_groups.job_group_id, t.cancelled IS NOT NULL AS cancelled, userdata, job_groups.user, format_version
-FROM job_groups
-LEFT JOIN batches ON job_groups.batch_id = batches.id
-LEFT JOIN LATERAL (
-  SELECT 1 AS cancelled
-  FROM job_group_self_and_ancestors
-  INNER JOIN job_groups_cancelled
-    ON job_group_self_and_ancestors.batch_id = job_groups_cancelled.id AND
-      job_group_self_and_ancestors.ancestor_id = job_groups_cancelled.job_group_id
-  WHERE job_groups.batch_id = job_group_self_and_ancestors.batch_id AND
-    job_groups.job_group_id = job_group_self_and_ancestors.job_group_id
-) AS t ON TRUE
-WHERE job_groups.user = %s AND job_groups.`state` = 'running'
-ORDER BY job_groups.batch_id, job_groups.job_group_id;
-""",
-                (user,),
-                "user_runnable_jobs__select_running_batches",
-            ):
-                async for record in self.db.select_and_fetchall(
-                    """
-SELECT jobs.job_id, spec, cores_mcpu, regions_bits_rep, time_ready, job_group_id, n_max_attempts, count(attempts.job_id) AS n_prior_attempts
-FROM jobs FORCE INDEX(jobs_batch_id_ic_state_ar_n_regions_bits_rep_job_group_id)
-LEFT JOIN jobs_telemetry ON jobs.batch_id = jobs_telemetry.batch_id AND jobs.job_id = jobs_telemetry.job_id
-LEFT JOIN attempts ON jobs.batch_id = attempts.batch_id AND jobs.job_id = attempts.job_id
-WHERE jobs.batch_id = %s AND job_group_id = %s AND inst_coll = %s AND jobs.state = 'Ready' AND always_run = 1
-GROUP BY jobs.job_id, jobs.batch_id
-ORDER BY jobs.batch_id, jobs.job_group_id, inst_coll, state, always_run, -n_regions DESC, regions_bits_rep, jobs.job_id
-LIMIT 300;
-""",
-                    (job_group['batch_id'], job_group['job_group_id'], self.pool.name),
-                    "user_runnable_jobs__select_ready_always_run_jobs",
-                ):
-                    record['batch_id'] = job_group['batch_id']
-                    record['job_group_id'] = job_group['job_group_id']
-                    record['userdata'] = job_group['userdata']
-                    record['user'] = job_group['user']
-                    record['format_version'] = job_group['format_version']
-                    yield record
-                if not job_group['cancelled']:
-                    async for record in self.db.select_and_fetchall(
-                        """
-SELECT jobs.job_id, spec, cores_mcpu, regions_bits_rep, time_ready, job_group_id, n_max_attempts, count(attempts.attempt_id) AS n_prior_attempts
-FROM jobs FORCE INDEX(jobs_batch_id_ic_state_ar_n_regions_bits_rep_job_id)
-LEFT JOIN jobs_telemetry ON jobs.batch_id = jobs_telemetry.batch_id AND jobs.job_id = jobs_telemetry.job_id
-LEFT JOIN attempts ON jobs.batch_id = attempts.batch_id AND jobs.job_id = attempts.job_id
-WHERE jobs.batch_id = %s AND job_group_id = %s AND inst_coll = %s AND jobs.state = 'Ready' AND always_run = 0 AND cancelled = 0
-GROUP BY jobs.batch_id, inst_coll, state, always_run, n_regions, regions_bits_rep, jobs.job_id
-ORDER BY jobs.batch_id, inst_coll, state, always_run, n_regions, regions_bits_rep, jobs.job_id
-LIMIT 300;
-""",
-                        (job_group['batch_id'], job_group['job_group_id'], self.pool.name),
-                        "user_runnable_jobs__select_ready_jobs_batch_not_cancelled",
-                    ):
-                        record['batch_id'] = job_group['batch_id']
-                        record['job_group_id'] = job_group['job_group_id']
-                        record['userdata'] = job_group['userdata']
-                        record['user'] = job_group['user']
-                        record['format_version'] = job_group['format_version']
-                        yield record
-
         waitable_pool = WaitableSharedPool(self.async_worker_pool)
 
         should_wait = True
@@ -694,8 +714,10 @@ LIMIT 300;
 
             scheduled_cores_mcpu = 0
             share = user_share[user]
+            n_attempted_for_user = 0
+            made_progress_for_user = False
 
-            async for record in user_runnable_jobs(user):
+            async for record in self._user_runnable_jobs(user):
                 attempt_id = secret_alnum_string(6)
                 record['attempt_id'] = attempt_id
 
@@ -714,64 +736,64 @@ LIMIT 300;
                 )
 
                 if n_prior_attempts >= n_max_attempts:
-                    await mark_job_errored(
-                        self.app,
-                        record['batch_id'],
-                        record['job_group_id'],
-                        record['job_id'],
-                        attempt_id,
-                        record['user'],
-                        BatchFormatVersion(record['format_version']),
-                        'job has too many prior attempts',
+                    error_msg = 'job has too many prior attempts'
+                elif len(set(regions).intersection(supported_regions)) == 0:
+                    error_msg = (
+                        f'no regions given in {regions} are supported. choose from a region in {supported_regions}'
                     )
-                    continue
-
-                if len(set(regions).intersection(supported_regions)) == 0:
-                    await mark_job_errored(
-                        self.app,
-                        record['batch_id'],
-                        record['job_group_id'],
-                        record['job_id'],
-                        attempt_id,
-                        record['user'],
-                        BatchFormatVersion(record['format_version']),
-                        f'no regions given in {regions} are supported. choose from a region in {supported_regions}',
-                    )
-                    continue
-
-                if scheduled_cores_mcpu + record['cores_mcpu'] > allocated_cores_mcpu:
-                    if random.random() > self.exceeded_shares_counter.rate():
-                        self.exceeded_shares_counter.push(True)
-                        self.scheduler_state_changed.set()
-                        break
-                    self.exceeded_shares_counter.push(False)
-
-                instance = self.pool.get_instance(record['cores_mcpu'], regions)
-                if instance:
-                    instance.adjust_free_cores_in_memory(-record['cores_mcpu'])
-                    scheduled_cores_mcpu += record['cores_mcpu']
-
-                    scheduled_cores_mcpu_per_region[instance.region] += record['cores_mcpu']
-                    scheduled_jobs_per_region[instance.region] += 1
-
-                    n_scheduled += 1
-
-                    async def schedule_with_error_handling(app, record, instance):
-                        try:
-                            await schedule_job(app, record, instance)
-                        except Exception:
-                            if instance.state == 'active':
-                                instance.adjust_free_cores_in_memory(record['cores_mcpu'])
-
-                    await waitable_pool.call(schedule_with_error_handling, self.app, record, instance)
                 else:
-                    n_regions = len(regions)
-                    for region in regions:
-                        unscheduled_cores_mcpu_per_region[region] += record['cores_mcpu'] / n_regions
-                        unscheduled_jobs_per_region[region] += 1 / n_regions
+                    error_msg = None
 
-                if n_scheduled >= share:
-                    should_wait = False
+                if error_msg is not None:
+                    await mark_job_errored(
+                        self.app,
+                        record['batch_id'],
+                        record['job_group_id'],
+                        record['job_id'],
+                        attempt_id,
+                        record['user'],
+                        BatchFormatVersion(record['format_version']),
+                        error_msg,
+                    )
+                    made_progress_for_user = True
+                else:
+                    if scheduled_cores_mcpu + record['cores_mcpu'] > allocated_cores_mcpu:
+                        if random.random() > self.exceeded_shares_counter.rate():
+                            self.exceeded_shares_counter.push(True)
+                            self.scheduler_state_changed.set()
+                            break
+                        self.exceeded_shares_counter.push(False)
+
+                    instance = self.pool.get_instance(record['cores_mcpu'], regions)
+                    if instance:
+                        instance.adjust_free_cores_in_memory(-record['cores_mcpu'])
+                        scheduled_cores_mcpu += record['cores_mcpu']
+
+                        scheduled_cores_mcpu_per_region[instance.region] += record['cores_mcpu']
+                        scheduled_jobs_per_region[instance.region] += 1
+
+                        n_scheduled += 1
+                        made_progress_for_user = True
+
+                        async def schedule_with_error_handling(app, record, instance):
+                            try:
+                                await schedule_job(app, record, instance)
+                            except Exception:
+                                if instance.state == 'active':
+                                    instance.adjust_free_cores_in_memory(record['cores_mcpu'])
+
+                        await waitable_pool.call(schedule_with_error_handling, self.app, record, instance)
+                    else:
+                        n_regions = len(regions)
+                        for region in regions:
+                            unscheduled_cores_mcpu_per_region[region] += record['cores_mcpu'] / n_regions
+                            unscheduled_jobs_per_region[region] += 1 / n_regions
+
+                n_attempted_for_user += 1
+                if n_attempted_for_user >= share:
+                    # Rerun straight away only if this user's queue is moving; otherwise wait for a state change.
+                    if made_progress_for_user:
+                        should_wait = False
                     break
 
         await waitable_pool.wait()

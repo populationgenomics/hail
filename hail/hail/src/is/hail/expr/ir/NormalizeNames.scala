@@ -1,7 +1,9 @@
 package is.hail.expr.ir
 
 import is.hail.backend.ExecuteContext
+import is.hail.collection.FastSeq
 import is.hail.expr.ir.NormalizeNames.needsRenaming
+import is.hail.expr.ir.Scopes.ScopesSyntax
 import is.hail.expr.ir.defs._
 import is.hail.expr.ir.lowering.invariant.{NoSharedNodes, UniquelyNamed}
 import is.hail.types.virtual.Type
@@ -21,8 +23,7 @@ object NormalizeNames {
             val env = FreeVariables(ir, true, true)
             env.eval.m.keySet union
               env.agg.map(_.m.keySet).getOrElse(Set.empty) union
-              env.scan.map(_.m.keySet).getOrElse(Set.empty) union
-              env.relational.m.keySet
+              env.scan.map(_.m.keySet).getOrElse(Set.empty)
           } else {
             Set.empty
           }
@@ -38,7 +39,7 @@ object NormalizeNames {
     }
 
   def needsRenaming(ir: BaseIR): Boolean = ir match {
-    case _: RelationalLetMatrixTable | _: TableGen | _: TableMapPartitions | _: RelationalLetTable =>
+    case _: TableGen | _: TableMapPartitions =>
       true
     case _: MatrixIR | _: TableIR =>
       false
@@ -67,14 +68,9 @@ class NormalizeNames(freeVariables: Set[Name]) {
       var newEnv = env
       for {
         newBindings <- bindings.mapRecur { case Binding(name, value, scope) =>
-          val valueEnv = scope match {
-            case Scope.EVAL => newEnv
-            case Scope.AGG => newEnv.promoteAgg.noScan
-            case Scope.SCAN => newEnv.promoteScan.noAgg
-          }
-          for (newValue <- normalizeIR(value, valueEnv)) yield {
+          for (newValue <- normalizeIR(value, Binds.aggSeq(newEnv, scope))) yield {
             val newName = gen()
-            newEnv = newEnv.bindInScope(name, newName, scope)
+            newEnv = newEnv.bind(scope, FastSeq(name -> newName))
             Binding(newName, newValue.asInstanceOf[IR], scope)
           }
         }
@@ -88,14 +84,6 @@ class NormalizeNames(freeVariables: Set[Name]) {
         else name
       }
       done(Ref(newName, typ))
-    case RelationalRef(name, typ) =>
-      val newName = env.relational.lookupOption(name).getOrElse(
-        if (!freeVariables.contains(name)) throw new RuntimeException(
-          s"found free variable in normalize: $name; ${env.pretty(x => x.str)}"
-        )
-        else name
-      )
-      done(RelationalRef(newName, typ))
     case Recur(name, args, typ) =>
       val newName = env.eval.lookupOption(name) match {
         case Some(n) => n
@@ -108,12 +96,10 @@ class NormalizeNames(freeVariables: Set[Name]) {
       Recur(newName, args, typ).mapChildrenStackSafe(normalizeIR(_, env))
     case ir =>
       val bindingsMap = mutable.HashMap.empty[Name, Name]
-      val updateEnv: (BindingEnv[Name], Bindings[Type]) => BindingEnv[Name] =
-        if (needsRenaming(ir)) { (env, bindings) =>
-          val bindingsNames = bindings.map((name, _) => bindingsMap.getOrElseUpdate(name, gen()))
-          env.extend(bindingsNames)
-        } else { (env, bindings) => env.extend(bindings.map((name, _) => name)) }
-      ir.mapChildrenWithEnvStackSafe(env, updateEnv)(normalizeIR).map(modifyNames(_, bindingsMap))
+      val v: (Name, Type) => Name =
+        if (needsRenaming(ir)) (name, _) => bindingsMap.getOrElseUpdate(name, gen())
+        else (name, _) => name
+      ir.mapChildrenWithEnvStackSafe(env)(v)(normalizeIR).map(modifyNames(_, bindingsMap))
   }
 
   private def modifyNames(ir: BaseIR, map: collection.Map[Name, Name]): BaseIR = {
@@ -156,9 +142,6 @@ class NormalizeNames(freeVariables: Set[Name]) {
       case x: NDArrayMap2 => x.copy(lName = rename(x.lName), rName = rename(x.rName))
       case x: CollectDistributedArray => x.copy(cname = rename(x.cname), gname = rename(x.gname))
       case x: AggExplode => x.copy(name = rename(x.name))
-      case x: RelationalLet => x.copy(name = rename(x.name))
-      case x: RelationalLetTable => x.copy(name = rename(x.name))
-      case x: RelationalLetMatrixTable => x.copy(name = rename(x.name))
       case x: TableMapPartitions => x.copy(
           globalName = rename(x.globalName),
           partitionStreamName = rename(x.partitionStreamName),
