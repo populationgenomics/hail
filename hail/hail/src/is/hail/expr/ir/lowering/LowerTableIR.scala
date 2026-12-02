@@ -3,10 +3,8 @@ package is.hail.expr.ir.lowering
 import is.hail.annotations.RowSeq
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichArray
 import is.hail.expr.ir.{Memoized => M, _}
-import is.hail.expr.ir.Scope.EVAL
 import is.hail.expr.ir.agg.{AggExecuteContextExtensions, Extract}
 import is.hail.expr.ir.analyses.PartitionCounts
 import is.hail.expr.ir.defs._
@@ -20,7 +18,7 @@ import is.hail.types.physical.{PCanonicalBinary, PCanonicalTuple}
 import is.hail.types.virtual._
 import is.hail.utils._
 
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 
 import org.apache.spark.sql.Row
 
@@ -70,7 +68,7 @@ object TableStage {
     )
   }
 
-  def concatenate(ctx: ExecuteContext, children: IndexedSeq[TableStage]): TableStage = {
+  def concatenate(children: IndexedSeq[TableStage]): TableStage = {
     val keyType = children.head.kType
     assert(keyType.size == 0)
     assert(children.forall(_.kType == keyType))
@@ -86,7 +84,7 @@ object TableStage {
     val newGlobals = children.head.globals
     val globalsRef = Ref(freshName(), newGlobals.typ)
     val newPartitioner =
-      new RVDPartitioner(ctx.stateManager, keyType, children.flatMap(_.partitioner.rangeBounds))
+      new RVDPartitioner(keyType, children.flatMap(_.partitioner.rangeBounds))
 
     TableStage(
       children.flatMap(_.letBindings) :+ globalsRef.name -> newGlobals.ir,
@@ -150,13 +148,17 @@ class TableStage(
       ),
     )
 
-  def upcast(ctx: ExecuteContext, newType: TableType): TableStage = {
+  def upcast(lctx: LoweringContext, newType: TableType): TableStage = {
+    import lctx.ctx
     val newRowType = newType.rowType
     val newGlobalType = newType.globalType
     if (newRowType == rowType && newGlobalType == globalType) this
     else changePartitionerNoRepartition(partitioner.coarsen(newType.key.length))
       .mapPartition(None)(PruneDeadFields.upcast(ctx, _, TStream(newRowType)))
-      .mapGlobals(PruneDeadFields.upcast(ctx, _, newGlobalType))
+      .mapGlobals(
+        lctx,
+        PruneDeadFields.upcast(ctx, Ref(TableIR.globalName, globalType), newGlobalType),
+      )
   }
 
   def ctxType: Type = contexts.typ.asInstanceOf[TStream].elementType
@@ -261,15 +263,52 @@ class TableStage(
     )
   }
 
-  def mapGlobals(f: Atom => IR): TableStage = {
-    val newGlobals = f(globals)
-    val global = Ref(freshName(), newGlobals.typ)
+  def mapGlobals(lctx: LoweringContext, body: IR): TableStage = {
+    val value =
+      if (ContainsAgg(body))
+        // this stage's lets are already in scope here, so the copy must not bind them again
+        copy(letBindings = FastSeq.empty).deepCopy.aggregate(lctx, body)
+      else body
+
+    val newGlobals = Ref(freshName(), value.typ)
 
     copy(
-      letBindings = letBindings :+ global.name -> newGlobals,
-      broadcastVals = broadcastVals :+ global.name -> global.ir,
-      globals = global.ir,
+      letBindings =
+        letBindings :+ (TableIR.globalName -> globals.ir) :+ (newGlobals.name -> value),
+      broadcastVals = broadcastVals :+ newGlobals.name -> newGlobals.ir,
+      globals = newGlobals.ir,
     )
+  }
+
+  def evalLets(ctx: ExecuteContext): TableStage = {
+    def isCheap(v: IR): Boolean =
+      v match {
+        case _: Atom |
+            GetField(_: Atom, _) |
+            GetTupleElement(_: Atom, _) |
+            CastRename(_: Atom, _) =>
+          true
+        case _ => IsConstant(v)
+      }
+
+    val todo = letBindings.filterNot { case (_, v) => isCheap(v) }
+
+    if (todo.isEmpty) this
+    else {
+      val values =
+        Let(letBindings, MakeStruct(todo.map { case (n, v) => n.str -> Ref(n, v.typ) }))
+
+      val container = Ref(freshName(), values.typ)
+
+      copy(
+        letBindings =
+          (container.name -> CompileAndEvaluate.evalToIR(ctx, values)) +:
+            letBindings.map {
+              case b @ (_, v) if isCheap(v) => b
+              case (n, _) => n -> container.ir.get(n.str)
+            }
+      )
+    }
   }
 
   def mapCollect(staticID: String, dynamicID: IR = NA(TString))(f: Atom => IR): IR =
@@ -325,6 +364,133 @@ class TableStage(
 
   def countPerPartition(): IR =
     mapCollect("count_per_partition")(_.len.toL)
+
+  def aggregate(lctx: LoweringContext, query: IR): IR = {
+    import lctx.ctx
+    val aggs = Extract(ctx, query, lctx.requiredness).independent
+    val aggSigs = aggs.sigs
+
+    val initState = Let(
+      FastSeq(TableIR.globalName -> globals),
+      RunAgg(aggs.init, aggSigs.valuesOp, aggSigs.states),
+    )
+
+    val initStateRef = Ref(freshName(), initState.typ)
+    val withInitState = copy(
+      letBindings = letBindings ++ FastSeq(initStateRef.name -> initState),
+      broadcastVals = broadcastVals ++ FastSeq(initStateRef.name -> initStateRef.ir),
+    )
+
+    def initFromSerializedStates = aggSigs.initFromSerializedValueOp(initStateRef.ir)
+
+    val branchFactor = ctx.branchingFactor
+    val useTreeAggregate = aggSigs.shouldTreeAggregate && branchFactor < numPartitions
+    val isCommutative = aggSigs.isCommutative
+    logger.info(s"Aggregate: useTreeAggregate=$useTreeAggregate")
+    logger.info(s"Aggregate: commutative=$isCommutative")
+
+    if (useTreeAggregate) {
+      val tmpDir = ctx.createTmpPath("aggregate_intermediates/")
+
+      val codecSpec = TypedCodecSpec(
+        ctx,
+        PCanonicalTuple(true, Seq.fill(aggSigs.nAggs)(PCanonicalBinary(true)): _*),
+        BufferSpec.wireSpec,
+      )
+      val writer = ETypeValueWriter(codecSpec)
+      val reader = ETypeValueReader(codecSpec)
+      withInitState.mapCollectWithGlobals("table_aggregate") { part =>
+        Let(
+          FastSeq(TableIR.globalName -> globals),
+          RunAgg(
+            Begin(FastSeq(
+              initFromSerializedStates,
+              StreamFor(part, TableIR.rowName, aggs.seqPerElt),
+            )),
+            WriteValue(aggSigs.valuesOp, Str(tmpDir) + UUID4(), writer),
+            aggSigs.states,
+          ),
+        )
+      } { case (collected, globals) =>
+        def combineGroup(partArrayRef: Atom, useInitStates: Boolean): IR =
+          Begin(FastSeq(
+            if (useInitStates) initFromSerializedStates
+            else ReadValue(partArrayRef.at(0), reader, reader.spec.encodedVirtualType)
+              .bind(aggSigs.initFromSerializedValueOp),
+            StreamRange(if (useInitStates) 0 else 1, partArrayRef.len, 1, true)
+              .streamFor { idx =>
+                ReadValue(partArrayRef.at(idx), reader, reader.spec.encodedVirtualType)
+                  .bind(aggSigs.combOpValues)
+              },
+          ))
+
+        val treeAggregation =
+          tailLoop(TArray(TString), collected, 0) {
+            case (recur, Seq(currentAggStates, iterNumber)) =>
+              If(
+                currentAggStates.len <= branchFactor,
+                currentAggStates,
+                recur(
+                  FastSeq(
+                    cdaIR(
+                      currentAggStates.stream.grouped(branchFactor).streamMap(ToArray(_)),
+                      makestruct(),
+                      "table_tree_aggregate",
+                      strConcat("iteration=", iterNumber, ", n_states=", currentAggStates.len),
+                    ) { (context, _) =>
+                      RunAgg(
+                        combineGroup(context, false),
+                        WriteValue(aggSigs.valuesOp, Str(tmpDir) + UUID4(), writer),
+                        aggSigs.states,
+                      )
+                    },
+                    iterNumber + 1,
+                  )
+                ),
+              )
+          }
+
+        bindIR(treeAggregation) { finalParts =>
+          RunAgg(
+            combineGroup(finalParts, true),
+            Let(
+              FastSeq(TableIR.globalName -> globals),
+              aggs.result,
+            ),
+            aggSigs.states,
+          )
+        }
+      }
+    } else {
+      withInitState.mapCollectWithGlobals("table_aggregate_singlestage") { part =>
+        Let(
+          FastSeq(TableIR.globalName -> globals),
+          RunAgg(
+            Begin(FastSeq(
+              initFromSerializedStates,
+              StreamFor(part, TableIR.rowName, aggs.seqPerElt),
+            )),
+            aggSigs.valuesOp,
+            aggSigs.states,
+          ),
+        )
+      } { case (collected, globals) =>
+        Let(
+          FastSeq(TableIR.globalName -> globals),
+          RunAgg(
+            Begin(FastSeq(
+              initFromSerializedStates,
+              forIR(ToStream(collected, requiresMemoryManagementPerElement = true))(
+                aggSigs.combOpValues
+              ),
+            )),
+            aggs.result,
+            aggSigs.states,
+          ),
+        )
+      }
+    }
+  }
 
   def getGlobals(): IR =
     Let(letBindings, globals)
@@ -473,6 +639,7 @@ class TableStage(
       val newTableType = TableType(rowType, newPartitioner.kType.fieldNames, globalType)
       val reader = TableNativeReader.read(
         ec.fs,
+        ec.references,
         location,
         Some(NativeReaderOptions(
           intervals = newPartitioner.rangeBounds,
@@ -482,7 +649,7 @@ class TableStage(
       )
 
       val table = TableRead(newTableType, dropRows = false, tr = reader)
-      LowerTableIR.applyTable(table, DArrayLowering.All, ec, LoweringAnalyses.apply(table, ec))
+      LowerTableIR.applyTable(table, DArrayLowering.All, LoweringContext(ec, table))
     }
 
     assert(
@@ -498,7 +665,7 @@ class TableStage(
     require(newKey.forall(rowType.fieldNames.contains))
 
     val newKeyType = rowType.typeAfterSelectNames(newKey)
-    if (RVDPartitioner.isValid(partitioner.sm, newKeyType, partitioner.rangeBounds)) {
+    if (RVDPartitioner.isValid(newKeyType, partitioner.rangeBounds)) {
       changePartitionerNoRepartition(partitioner.copy(kType = newKeyType))
     } else {
       val adjustedPartitioner = partitioner.strictify()
@@ -526,7 +693,6 @@ class TableStage(
         case "right" => rightPart
         case "inner" => leftPart.intersect(rightPart)
         case "outer" => RVDPartitioner.generate(
-            partitioner.sm,
             this.kType.fieldNames.take(joinKey),
             this.kType,
             leftPart.rangeBounds ++ rightPart.rangeBounds,
@@ -641,7 +807,6 @@ class TableStage(
     val sorted = sortedReader.lower(ctx, sortedReader.fullType)
     assert(sorted.kType.fieldNames == "__partNum" +: right.key)
     val newRightPartitioner = new RVDPartitioner(
-      ctx.stateManager,
       Some(1),
       TStruct.concat(TStruct("__partNum" -> TInt32), right.kType),
       ArraySeq.tabulate(partitioner.numPartitions)(i =>
@@ -652,7 +817,7 @@ class TableStage(
       sorted
         .repartitionNoShuffle(ctx, newRightPartitioner)
         .changePartitionerNoRepartition(
-          RVDPartitioner.unkeyed(ctx.stateManager, newRightPartitioner.numPartitions)
+          RVDPartitioner.unkeyed(newRightPartitioner.numPartitions)
         )
         .mapPartition(None)(_.streamMap(_.select(right.rowType.fieldNames)))
 
@@ -664,11 +829,12 @@ object LowerTableIR extends Logging {
   def apply(
     ir: IR,
     typesToLower: DArrayLowering.Type,
-    ctx: ExecuteContext,
-    analyses: LoweringAnalyses,
+    lctx: LoweringContext,
   ): IR = {
+    import lctx.ctx
+
     def lower(tir: TableIR): TableStage =
-      this.applyTable(tir, typesToLower, ctx, analyses)
+      this.applyTable(tir, typesToLower, lctx)
 
     val lowered = ir match {
       case TableCount(tableIR) =>
@@ -742,131 +908,7 @@ object LowerTableIR extends Logging {
         lower(child).collectWithGlobals("table_collect")
 
       case TableAggregate(child, query) =>
-        val aggs = Extract(ctx, query, analyses.requirednessAnalysis).independent
-        val aggSigs = aggs.sigs
-
-        val lc = lower(child)
-
-        val initState = Let(
-          FastSeq(TableIR.globalName -> lc.globals),
-          RunAgg(aggs.init, aggSigs.valuesOp, aggSigs.states),
-        )
-
-        val initStateRef = Ref(freshName(), initState.typ)
-        val lcWithInitBinding = lc.copy(
-          letBindings = lc.letBindings ++ FastSeq(initStateRef.name -> initState),
-          broadcastVals = lc.broadcastVals ++ FastSeq(initStateRef.name -> initStateRef.ir),
-        )
-
-        def initFromSerializedStates = aggSigs.initFromSerializedValueOp(initStateRef.ir)
-
-        val branchFactor = ctx.branchingFactor
-        val useTreeAggregate = aggSigs.shouldTreeAggregate && branchFactor < lc.numPartitions
-        val isCommutative = aggSigs.isCommutative
-        logger.info(s"Aggregate: useTreeAggregate=$useTreeAggregate")
-        logger.info(s"Aggregate: commutative=$isCommutative")
-
-        if (useTreeAggregate) {
-          val tmpDir = ctx.createTmpPath("aggregate_intermediates/")
-
-          val codecSpec = TypedCodecSpec(
-            ctx,
-            PCanonicalTuple(true, Seq.fill(aggSigs.nAggs)(PCanonicalBinary(true)): _*),
-            BufferSpec.wireSpec,
-          )
-          val writer = ETypeValueWriter(codecSpec)
-          val reader = ETypeValueReader(codecSpec)
-          lcWithInitBinding.mapCollectWithGlobals("table_aggregate") { part =>
-            Let(
-              FastSeq(TableIR.globalName -> lc.globals),
-              RunAgg(
-                Begin(FastSeq(
-                  initFromSerializedStates,
-                  StreamFor(part, TableIR.rowName, aggs.seqPerElt),
-                )),
-                WriteValue(aggSigs.valuesOp, Str(tmpDir) + UUID4(), writer),
-                aggSigs.states,
-              ),
-            )
-          } { case (collected, globals) =>
-            def combineGroup(partArrayRef: Atom, useInitStates: Boolean): IR =
-              Begin(FastSeq(
-                if (useInitStates) initFromSerializedStates
-                else ReadValue(partArrayRef.at(0), reader, reader.spec.encodedVirtualType)
-                  .bind(aggSigs.initFromSerializedValueOp),
-                StreamRange(if (useInitStates) 0 else 1, partArrayRef.len, 1, true)
-                  .streamFor { idx =>
-                    ReadValue(partArrayRef.at(idx), reader, reader.spec.encodedVirtualType)
-                      .bind(aggSigs.combOpValues)
-                  },
-              ))
-
-            val treeAggregation =
-              tailLoop(TArray(TString), collected, 0) {
-                case (recur, Seq(currentAggStates, iterNumber)) =>
-                  If(
-                    currentAggStates.len <= branchFactor,
-                    currentAggStates,
-                    recur(
-                      FastSeq(
-                        cdaIR(
-                          currentAggStates.stream.grouped(branchFactor).streamMap(ToArray(_)),
-                          makestruct(),
-                          "table_tree_aggregate",
-                          strConcat("iteration=", iterNumber, ", n_states=", currentAggStates.len),
-                        ) { (context, _) =>
-                          RunAgg(
-                            combineGroup(context, false),
-                            WriteValue(aggSigs.valuesOp, Str(tmpDir) + UUID4(), writer),
-                            aggSigs.states,
-                          )
-                        },
-                        iterNumber + 1,
-                      )
-                    ),
-                  )
-              }
-
-            bindIR(treeAggregation) { finalParts =>
-              RunAgg(
-                combineGroup(finalParts, true),
-                Let(
-                  FastSeq(TableIR.globalName -> globals),
-                  aggs.result,
-                ),
-                aggSigs.states,
-              )
-            }
-          }
-        } else {
-          lcWithInitBinding.mapCollectWithGlobals("table_aggregate_singlestage") { part =>
-            Let(
-              FastSeq(TableIR.globalName -> lc.globals),
-              RunAgg(
-                Begin(FastSeq(
-                  initFromSerializedStates,
-                  StreamFor(part, TableIR.rowName, aggs.seqPerElt),
-                )),
-                aggSigs.valuesOp,
-                aggSigs.states,
-              ),
-            )
-          } { case (collected, globals) =>
-            Let(
-              FastSeq(TableIR.globalName -> globals),
-              RunAgg(
-                Begin(FastSeq(
-                  initFromSerializedStates,
-                  forIR(ToStream(collected, requiresMemoryManagementPerElement = true))(
-                    aggSigs.combOpValues
-                  ),
-                )),
-                aggs.result,
-                aggSigs.states,
-              ),
-            )
-          }
-        }
+        lower(child).aggregate(lctx, query)
 
       case TableToValueApply(child, NPartitionsTable()) =>
         lower(child).getNumPartitions()
@@ -875,14 +917,14 @@ object LowerTableIR extends Logging {
         writer.lower(
           ctx,
           lower(child),
-          tcoerce[RTable](analyses.requirednessAnalysis.lookup(child)),
+          tcoerce[RTable](lctx.requiredness.lookup(child)),
         )
 
       case TableMultiWrite(children, writer) =>
         writer.lower(
           ctx,
           children.map(child =>
-            (lower(child), tcoerce[RTable](analyses.requirednessAnalysis.lookup(child)))
+            (lower(child), tcoerce[RTable](lctx.requiredness.lookup(child)))
           ),
         )
 
@@ -899,14 +941,15 @@ object LowerTableIR extends Logging {
   def applyTable(
     tir: TableIR,
     typesToLower: DArrayLowering.Type,
-    ctx: ExecuteContext,
-    analyses: LoweringAnalyses,
+    lctx: LoweringContext,
   ): TableStage = {
+    import lctx.ctx
+
     def lowerIR(ir: IR): IR =
-      LowerToCDA.lower(ir, typesToLower, ctx, analyses)
+      LowerToCDA.lower(ir, typesToLower, lctx)
 
     def lower(tir: TableIR): TableStage =
-      this.applyTable(tir, typesToLower, ctx, analyses)
+      this.applyTable(tir, typesToLower, lctx)
 
     if (typesToLower == DArrayLowering.BMOnly)
       throw new LowererUnsupportedOperation(
@@ -934,7 +977,7 @@ object LowerTableIR extends Logging {
           ),
           FastSeq(global.name -> global.ir),
           global.ir,
-          RVDPartitioner.unkeyed(ctx.stateManager, nPartitionsAdj),
+          RVDPartitioner.unkeyed(nPartitionsAdj),
           TableStageDependency.none,
           M.eval {
             for {
@@ -1000,7 +1043,7 @@ object LowerTableIR extends Logging {
           },
           partition = ctx =>
             M.eval {
-              val rows: M[Scope.EVAL.type] =
+              val rows: M =
                 (cname -> ctx.get(2)) >> body
 
               if (partitioner.kType.fields.isEmpty) rows
@@ -1037,7 +1080,6 @@ object LowerTableIR extends Logging {
         TableStage(
           makestruct(),
           new RVDPartitioner(
-            ctx.stateManager,
             Array("idx"),
             tir.typ.rowType,
             ranges.map { case (start, end) =>
@@ -1052,7 +1094,7 @@ object LowerTableIR extends Logging {
         )
 
       case TableMapGlobals(child, newGlobals) =>
-        lower(child).mapGlobals(old => Let(FastSeq(TableIR.globalName -> old), newGlobals))
+        lower(child).mapGlobals(lctx, newGlobals)
 
       case TableAggregateByKey(child, expr) =>
         val loweredChild = lower(child)
@@ -1083,7 +1125,7 @@ object LowerTableIR extends Logging {
       case TableDistinct(child) =>
         val loweredChild = lower(child)
 
-        if (analyses.distinctKeyedAnalysis.contains(child)) loweredChild
+        if (lctx.distinctKeyed.contains(child)) loweredChild
         else loweredChild
           .repartitionNoShuffle(
             ctx,
@@ -1106,11 +1148,10 @@ object LowerTableIR extends Logging {
         val loweredChild = lower(child)
         val part = loweredChild.partitioner
         val kt = child.typ.keyType
-        val ord = PartitionBoundOrdering(ctx.stateManager, kt)
+        val ord = PartitionBoundOrdering(kt)
         val iord = ord.intervalEndpointOrdering
 
         val filterPartitioner = new RVDPartitioner(
-          ctx.stateManager,
           kt,
           Interval.union(intervals, ord.intervalEndpointOrdering),
         )
@@ -1157,7 +1198,7 @@ object LowerTableIR extends Logging {
                 !invoke("partitionerContains", TBoolean, intervals, key),
             )
 
-        val newPart = new RVDPartitioner(ctx.stateManager, kt, newRangeBounds)
+        val newPart = new RVDPartitioner(kt, newRangeBounds)
 
         TableStage(
           letBindings = loweredChild.letBindings,
@@ -1194,12 +1235,12 @@ object LowerTableIR extends Logging {
         )
 
       case TableHead(child, targetNumRows) =>
-        val loweredChild = lower(child)
+        val loweredChild = lower(child).evalLets(ctx)
 
         val newContexts =
           M.eval {
             for {
-              _ <- M.sequence(loweredChild.letBindings.map(M.let[EVAL.type]): _*)
+              _ <- M.sequence(loweredChild.letBindings.map(M.let): _*)
               contexts <- loweredChild.contexts.toArray
               nPartitions <- contexts.len
 
@@ -1209,7 +1250,16 @@ object LowerTableIR extends Logging {
                     val (parts, rows) = nPartsAndRows(sizes, targetNumRows)((_, take) => take)
                     maketuple(parts, rows)
                   case None =>
-                    nPartsAndRows(loweredChild, contexts, nPartitions, targetNumRows)(minIR(_, _))
+                    // Each partition is read once, so rows past the target
+                    // cannot change the answer and need not be counted.
+                    def countUpToTarget(rows: Atom): IR =
+                      if (targetNumRows <= Int.MaxValue) rows.take(targetNumRows.toInt).len
+                      else rows.len
+
+                    nPartsAndRows(loweredChild, contexts, nPartitions, targetNumRows,
+                      countUpToTarget)(
+                      minIR(_, _)
+                    )
                 }
 
               nPartsToTake <- nPartsAndLastRowCount.get(0)
@@ -1236,12 +1286,12 @@ object LowerTableIR extends Logging {
         )
 
       case TableTail(child, targetNumRows) =>
-        val loweredChild = lower(child)
+        val loweredChild = lower(child).evalLets(ctx)
 
         val newContexts =
           M.eval {
             for {
-              _ <- M.sequence(loweredChild.letBindings.map(M.let[EVAL.type]): _*)
+              _ <- M.sequence(loweredChild.letBindings.map(M.let): _*)
               contexts <- loweredChild.contexts.toArray
               nPartitions <- contexts.len
               reverse <- StreamRange(nPartitions - 1, -1, -1).streamMap(contexts.at(_)).toArray
@@ -1253,7 +1303,7 @@ object LowerTableIR extends Logging {
                     maketuple(n, math.max(0, drop))
 
                   case None =>
-                    nPartsAndRows(loweredChild, reverse, nPartitions, targetNumRows) {
+                    nPartsAndRows(loweredChild, reverse, nPartitions, targetNumRows, _.len) {
                       (takeRight, remainder) => maxIR(0L, takeRight - remainder)
                     }
                 }
@@ -1292,7 +1342,7 @@ object LowerTableIR extends Logging {
           }
         } else {
 
-          val aggs = Extract(ctx, newRow, analyses.requirednessAnalysis, isScan = true).independent
+          val aggs = Extract(ctx, newRow, lctx.requiredness, isScan = true).independent
           val aggSigs = aggs.sigs
 
           val initState = RunAgg(
@@ -1593,7 +1643,7 @@ object LowerTableIR extends Logging {
         lower(left).intervalAlignAndZipPartitions(
           ctx,
           lower(right),
-          analyses.requirednessAnalysis.lookup(right).asInstanceOf[RTable].rowType,
+          lctx.requiredness.lookup(right).asInstanceOf[RTable].rowType,
           (lGlobals, _) => lGlobals,
           { (lstream, rstream) =>
             if (product)
@@ -1613,17 +1663,16 @@ object LowerTableIR extends Logging {
       case tj @ TableJoin(left, right, _, _) =>
         val loweredLeft = lower(left)
         val loweredRight = lower(right)
-        LowerTableIRHelpers.lowerTableJoin(ctx, analyses, tj, loweredLeft, loweredRight)
+        LowerTableIRHelpers.lowerTableJoin(lctx, tj, loweredLeft, loweredRight)
 
       case x @ TableUnion(children) =>
         val lowered = children.map(lower)
         val keyType = x.typ.keyType
 
         if (keyType.size == 0) {
-          TableStage.concatenate(ctx, lowered)
+          TableStage.concatenate(lowered)
         } else {
           val newPartitioner = RVDPartitioner.generate(
-            ctx.stateManager,
             keyType,
             lowered.flatMap(_.partitioner.rangeBounds),
           )
@@ -1652,7 +1701,6 @@ object LowerTableIR extends Logging {
         val lowered = children.map(lower)
         val keyType = x.typ.keyType
         val newPartitioner = RVDPartitioner.generate(
-          ctx.stateManager,
           keyType,
           lowered.flatMap(_.partitioner.rangeBounds),
         )
@@ -1695,8 +1743,7 @@ object LowerTableIR extends Logging {
         require(t.definitelyDoesNotShuffle)
         val loweredChild = lower(child)
         loweredChild.changePartitionerNoRepartition(RVDPartitioner.unkeyed(
-          ctx.stateManager,
-          loweredChild.partitioner.numPartitions,
+          loweredChild.partitioner.numPartitions
         ))
 
       case TableExplode(child, path) =>
@@ -1815,10 +1862,10 @@ object LowerTableIR extends Logging {
             entriesFieldName,
             ArrayLen(GetField(lc.globals, colsFieldName)),
           )
-        }.mapGlobals(_ => makestruct())
+        }.mapGlobals(lctx, makestruct())
 
       case BlockMatrixToTable(bmir) =>
-        val ts = LowerBlockMatrixIR.lowerToTableStage(bmir, typesToLower, ctx, analyses)
+        val ts = LowerBlockMatrixIR.lowerToTableStage(bmir, typesToLower, lctx)
         // I now have an unkeyed table of (blockRow, blockCol, block).
         ts.mapPartitionWithContext { (partition, _) =>
           flatMapIR(partition) { row =>
@@ -1932,6 +1979,7 @@ object LowerTableIR extends Logging {
     contexts: Atom,
     nPartitions: Atom,
     target: Long,
+    count: Atom => IR,
   )(
     f: (Atom, Atom) => IR
   ): IR = {
@@ -1949,7 +1997,7 @@ object LowerTableIR extends Logging {
                 .mapCollect(
                   "table_head_or_tail_recursive_count",
                   strConcat("iteration=", i, ",nParts=", n),
-                )(_.len)
+                )(count)
 
             n <- counts.len
             p <- m + n

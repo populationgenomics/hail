@@ -6,7 +6,6 @@ import is.hail.TestUtils._
 import is.hail.annotations.{BroadcastRow, ExtendedOrdering, RowSeq, SafeNDArray}
 import is.hail.backend.ExecuteContext
 import is.hail.collection.{FastSeq, IntArrayBuilder}
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.Nat
 import is.hail.expr.ir.TestUtils._
@@ -26,12 +25,16 @@ import is.hail.types.physical.stypes.primitives.SInt32
 import is.hail.types.virtual._
 import is.hail.types.virtual.TIterable.elementType
 import is.hail.utils._
-import is.hail.variant.{Call2, Locus}
+import is.hail.variant.{Call2, Locus, ReferenceGenome}
+import is.hail.variant.BuiltinLoci.{builtin, tlocus}
 
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 
+import java.util.regex.Pattern
+
 import org.apache.spark.sql.Row
+import org.json4s.Formats
 import org.json4s.jackson.{JsonMethods, Serialization}
 import org.junit.jupiter.api.Test
 
@@ -3362,7 +3365,7 @@ class IRSuite {
       invoke(
         "index_bgen",
         TInt64,
-        ArraySeq(TLocus("GRCh37")),
+        ArraySeq(tlocus("GRCh37")),
         Str(getTestResource("example.8bits.bgen")),
         Str(getTestResource("example.8bits.bgen.idx2")),
         Literal(TDict(TString, TString), Map("01" -> "1")),
@@ -3507,7 +3510,45 @@ class IRSuite {
       filterIR(st)(_ => b) -> ArraySeq(st),
       flatMapIR(sta)(ToStream(_)) -> ArraySeq(sta),
       foldIR(st, I32(0))((_, v) => v) -> ArraySeq(st),
-      StreamFold2(foldIR(st, I32(0))((_, v) => v)) -> ArraySeq(st),
+      StreamFold2(foldIR(st, I32(0))((_, v) => v)) -> ArraySeq(st), {
+        val kv = TStruct("k" -> TInt32, "v" -> TString)
+        val kvs = Ref(freshName(), TStream(kv))
+        val curKey = Ref(freshName(), TStruct("k" -> TInt32))
+        val curVals = Ref(freshName(), TArray(kv))
+        StreamZipJoin(
+          FastSeq(kvs, kvs),
+          FastSeq("k"),
+          curKey.name,
+          curVals.name,
+          MakeTuple.ordered(FastSeq(curKey, curVals)),
+        ) -> ArraySeq(kvs)
+      }, {
+        val kv = TStruct("k" -> TInt32, "v" -> TString)
+        val ctxRef = Ref(freshName(), TInt32)
+        val curKey = Ref(freshName(), TStruct("k" -> TInt32))
+        val curVals = Ref(freshName(), TArray(kv))
+        StreamZipJoinProducers(
+          a,
+          ctxRef.name,
+          MakeStream(FastSeq(MakeStruct(FastSeq("k" -> ctxRef, "v" -> str))), TStream(kv)),
+          FastSeq("k"),
+          curKey.name,
+          curVals.name,
+          MakeTuple.ordered(FastSeq(curKey, curVals)),
+        ) -> ArraySeq(a)
+      }, {
+        val edges = Ref(freshName(), TArray(TTuple(TInt32, TInt32)))
+        val tl = Ref(freshName(), TTuple(TInt32))
+        val tr = Ref(freshName(), TTuple(TInt32))
+        ArrayMaximalIndependentSet(
+          edges,
+          Some((
+            tl.name,
+            tr.name,
+            Cast(GetTupleElement(tl, 0) - GetTupleElement(tr, 0), TFloat64),
+          )),
+        ) -> ArraySeq(edges)
+      },
       streamScanIR(st, I32(0))((_, v) => v) -> ArraySeq(st),
       StreamWhiten(whitenStream, "newChunk", "prevWindow", 1, 1, 1, 1, false) -> ArraySeq(
         whitenStream
@@ -3569,6 +3610,8 @@ class IRSuite {
       AggFilter(True(), I32(0), false) -> (_.createAgg),
       aggExplodeIR(NA(TStream(TInt32)))(_ => I32(0)) -> (_.createAgg),
       AggGroupBy(True(), I32(0), false) -> (_.createAgg),
+      aggArrayPerElement(a, knownLength = Some(I32(2)))((elt, idx) => collect(elt + idx)) ->
+        (_.createAgg.bindAgg(a.name, a.typ)),
       ApplyAggOp(Collect())(I32(0)) -> (_.createAgg),
       ApplyAggOp(CallStats(), I32(2))(call) -> (_.createAgg.bindAgg(
         call.name,
@@ -3615,6 +3658,7 @@ class IRSuite {
       MatrixToValueApply(mt, ForceCountMatrixTable()),
       TableWrite(table, TableNativeWriter("/path/to/data.ht")),
       MatrixWrite(mt, MatrixNativeWriter("/path/to/data.mt")),
+      MatrixWrite(mt, MatrixNativePartitionedColumnsWriter("/path/to/data", 4)),
       MatrixWrite(vcf, MatrixVCFWriter("/path/to/sample.vcf")),
       MatrixWrite(vcf, MatrixPLINKWriter("/path/to/base")),
       MatrixWrite(bgen, MatrixGENWriter("/path/to/base")),
@@ -3657,6 +3701,14 @@ class IRSuite {
         Begin(FastSeq()),
         RelationalWriter("path", overwrite = false, None),
       ),
+      WriteMetadata(
+        Begin(FastSeq()),
+        RelationalWriter(
+          "path",
+          overwrite = false,
+          Some("references" -> Set(builtin(ReferenceGenome.GRCh38))),
+        ),
+      ),
       ReadValue(
         Str("foo"),
         ETypeValueReader(TypedCodecSpec(
@@ -3670,8 +3722,7 @@ class IRSuite {
         I32(1),
         Str("foo"),
         ETypeValueWriter(TypedCodecSpec(ctx, PInt32(), BufferSpec.default)),
-      ),
-      relationalBindIR(I32(0))(_ => I32(0)), {
+      ), {
         val y = freshName()
         TailLoop(y, IndexedSeq(freshName() -> I32(0)), TInt32, Recur(y, FastSeq(I32(4)), TInt32))
       },
@@ -3687,9 +3738,16 @@ class IRSuite {
     try {
       val fs = ctx.fs
 
-      val read = TableIR.read(fs, getTestResource("backward_compatability/1.1.0/table/0.ht"))
-      val mtRead =
-        MatrixIR.read(fs, getTestResource("backward_compatability/1.0.0/matrix_table/0.hmt"))
+      val read = TableIR.read(
+        fs,
+        ctx.references,
+        getTestResource("backward_compatability/1.1.0/table/0.ht"),
+      )
+      val mtRead = MatrixIR.read(
+        fs,
+        ctx.references,
+        getTestResource("backward_compatability/1.0.0/matrix_table/0.hmt"),
+      )
       val b = True()
 
       val xs: Array[TableIR] = Array(
@@ -3764,10 +3822,9 @@ class IRSuite {
           read,
           FastSeq(Interval(IntervalEndpoint(RowSeq(0), -1), IntervalEndpoint(RowSeq(10), 1))),
           keep = false,
-        ),
-        RelationalLetTable(freshName(), I32(0), read), {
+        ), {
           val structs = MakeStream(FastSeq(), TStream(TStruct()))
-          val partitioner = RVDPartitioner.empty(ctx.stateManager, TStruct())
+          val partitioner = RVDPartitioner.empty(TStruct())
           TableGen(
             structs,
             MakeStruct(FastSeq()),
@@ -3800,7 +3857,7 @@ class IRSuite {
         invoke(
           "index_bgen",
           TInt64,
-          ArraySeq(TLocus("GRCh37")),
+          ArraySeq(tlocus("GRCh37")),
           Str(getTestResource("example.8bits.bgen")),
           Str(getTestResource("example.8bits.bgen.idx2")),
           Literal(TDict(TString, TString), Map("01" -> "1")),
@@ -3809,9 +3866,16 @@ class IRSuite {
         ),
       )
 
-      val tableRead = TableIR.read(fs, getTestResource("backward_compatability/1.1.0/table/0.ht"))
-      val read =
-        MatrixIR.read(fs, getTestResource("backward_compatability/1.0.0/matrix_table/0.hmt"))
+      val tableRead = TableIR.read(
+        fs,
+        ctx.references,
+        getTestResource("backward_compatability/1.1.0/table/0.ht"),
+      )
+      val read = MatrixIR.read(
+        fs,
+        ctx.references,
+        getTestResource("backward_compatability/1.0.0/matrix_table/0.hmt"),
+      )
       val range = MatrixIR.range(ctx, 3, 7, None)
       val vcf = importVCF(getTestResource("sample.vcf"))(ctx)
 
@@ -3908,7 +3972,6 @@ class IRSuite {
           FastSeq(Interval(IntervalEndpoint(RowSeq(0), -1), IntervalEndpoint(RowSeq(10), 1))),
           keep = false,
         ),
-        RelationalLetMatrixTable(freshName(), I32(0), read),
       )
 
       xs.map(x => Array(x))
@@ -3951,6 +4014,47 @@ class IRSuite {
     val s = Pretty.sexprStyle(x, elideLiterals = false)
     val x2 = IRParser.parse_value_ir(ctx, s, refMap)
     assert(x2 == x)
+  }
+
+  @Test def testParserKeepsEvalAndAggBindingsOfOneNameApart(implicit ctx: ExecuteContext): Unit = {
+    val x = Name("x")
+    val y = Ref(Name("y"), TInt32)
+    val block = Block(
+      FastSeq(
+        Binding(x, Str("a")),
+        Binding(x, I32(1), Scope.AGG),
+        Binding(y.name, Ref(x, TInt32), Scope.AGG),
+      ),
+      maketuple(Ref(x, TString), ApplyAggOp(Collect())(y)),
+    )
+    testValueIRParser(block, BindingEnv.empty[Type].createAgg)
+  }
+
+  def testParserRejects() = ArraySeq(
+    ("(Ref x)", "unbound ref `x`"),
+    ("(Recur f (I32 0))", "unbound loop `f`"),
+  )
+
+  @ParameterizedTest
+  def testParserRejects(src: String, msg: String)(implicit ctx: ExecuteContext): Unit =
+    interceptFatal(Pattern.quote(msg))(IRParser.parse_value_ir(ctx, src))
+
+  // A relational writer names the reference genomes it writes, as types do, and reads them back as
+  // the reference genomes in scope.
+  @Test def testRelationalWriterNamesItsReferenceGenomes(implicit ctx: ExecuteContext): Unit = {
+    val rg = builtin(ReferenceGenome.GRCh38).copy(name = "user_defined")
+    ctx.local(references = ctx.references.withReferences(Seq(rg))) { ctx =>
+      val x = WriteMetadata(
+        Begin(FastSeq()),
+        RelationalWriter("path", overwrite = false, Some("references" -> Set(rg))),
+      )
+      val s = Pretty.sexprStyle(x, elideLiterals = false)
+      assert(s.contains(rg.name) && !s.contains("chrX"), s.take(500))
+      val x2 = IRParser.parse_value_ir(ctx, s)
+      assert(x2 == x)
+      val RelationalWriter(_, _, Some((_, rgs))) = x2.asInstanceOf[WriteMetadata].writer: @unchecked
+      assert(rgs.forall(_ eq rg))
+    }
   }
 
   @ParameterizedTest
@@ -4031,7 +4135,7 @@ class IRSuite {
         ctx,
         t1,
         BroadcastRow(ctx, RowSeq(1, 1.1), t1.globalType),
-        RVD.empty(ctx, t1.canonicalRVDType),
+        RVD.empty(t1.canonicalRVDType),
       ),
       ctx.theHailClassLoader,
     )
@@ -4040,7 +4144,7 @@ class IRSuite {
         ctx,
         t2,
         BroadcastRow(ctx, RowSeq(2, 2.2), t2.globalType),
-        RVD.empty(ctx, t2.canonicalRVDType),
+        RVD.empty(t2.canonicalRVDType),
       ),
       ctx.theHailClassLoader,
     )
@@ -4071,65 +4175,28 @@ class IRSuite {
     assertEvalsTo(ir, 61L)
   }
 
-  @Test def testRelationalLet(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
+  // EvalRelationalToValue replaces the TableCount with its value where it sits, before the outer
+  // table is lowered
+  @Test def testRelationalToValueInRowExpr(implicit ctx: ExecuteContext): Unit = {
+    implicit val execStrats = ExecStrategy.allRelational
 
-    val ir = relationalBindIR(NA(TInt32))(x => x)
-    assertEvalsTo(ir, null)
-  }
-
-  @Test def testRelationalLetTable(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
-
-    val t = TArray(TStruct("x" -> TInt32))
-    val x = RelationalRef(freshName(), t)
+    val mapped = TableMapRows(
+      TableRange(3, 2),
+      InsertFields(
+        Ref(TableIR.rowName, TStruct("idx" -> TInt32)),
+        FastSeq("n" -> TableCount(TableRange(5, 1))),
+      ),
+    )
     val ir = TableAggregate(
-      RelationalLetTable(
-        x.name,
-        Literal(t, FastSeq(RowSeq(1))),
-        TableParallelize(MakeStruct(FastSeq(
-          "rows" -> x,
-          "global" -> MakeStruct(FastSeq()),
-        ))),
-      ),
-      ApplyAggOp(Count())(),
+      mapped,
+      ApplyAggOp(Sum())(GetField(Ref(TableIR.rowName, mapped.typ.rowType), "n")),
     )
-    assertEvalsTo(ir, 1L)
-  }
-
-  @Test def testRelationalLetMatrixTable(implicit ctx: ExecuteContext): Unit = {
-    implicit val execStrats = ExecStrategy.interpretOnly
-
-    val t = TArray(TStruct("x" -> TInt32))
-    val x = RelationalRef(freshName(), t)
-    val m = CastTableToMatrix(
-      TableMapGlobals(
-        TableMapRows(
-          TableRange(1, 1),
-          InsertFields(
-            Ref(TableIR.rowName, TStruct("idx" -> TInt32)),
-            FastSeq("entries" -> x),
-          ),
-        ),
-        MakeStruct(FastSeq("cols" -> MakeArray(
-          FastSeq(MakeStruct(FastSeq("s" -> I32(0)))),
-          TArray(TStruct("s" -> TInt32)),
-        ))),
-      ),
-      "entries",
-      "cols",
-      FastSeq(),
-    )
-    val ir = MatrixAggregate(
-      RelationalLetMatrixTable(x.name, Literal(t, FastSeq(RowSeq(1))), m),
-      ApplyAggOp(Count())(),
-    )
-    assertEvalsTo(ir, 1L)
+    assertEvalsTo(ir, 15L)
   }
 
   def testRelationalFunctionsSerialize(ctx: ExecuteContext) = Seq[Any](
     TableFilterPartitions(ArraySeq(1, 2, 3), keep = true),
-    VEP(ctx.fs, getTestResource("dummy_vep_config.json"), false, 1, true),
+    VEP(ctx.fs, ctx.references, getTestResource("dummy_vep_config.json"), false, 1, true),
     WrappedMatrixToTableFunction(
       LinearRegressionRowsSingle(ArraySeq("foo"), "bar", ArraySeq("baz"), 1, ArraySeq("a", "b")),
       "foo",
@@ -4179,7 +4246,7 @@ class IRSuite {
 
   @ParameterizedTest
   def testRelationalFunctionsSerialize(x: Any)(implicit ctx: ExecuteContext): Unit = {
-    implicit val formats = RelationalFunctions.formats
+    implicit val formats: Formats = RelationalFunctions.formats(ctx.references)
 
     x match {
       case x: MatrixToMatrixFunction =>
@@ -4217,7 +4284,7 @@ class IRSuite {
     val t = TTuple(FastSeq(TupleField(1, TInt64)))
     val lit = Literal(t, RowSeq(1L))
 
-    assert(IRParser.parseType(t.parsableString()) == t)
+    assert(IRParser.parseType(t.parsableString(), ctx.references) == t)
     assert(IRParser.parse_value_ir(ctx, Pretty.sexprStyle(lit, elideLiterals = false)) == lit)
   }
 
@@ -4236,7 +4303,7 @@ class IRSuite {
     val v = ctx.backend.execute(ctx, ir)
 
     assert(
-      ir.typ.ordering(ctx.stateManager).equiv(
+      ir.typ.ordering.equiv(
         FastSeq(
           Interval(
             RowSeq(Locus("20", 10277621)),
@@ -4305,6 +4372,28 @@ class IRSuite {
       }
 
     assert(memUsed == memUsed2)
+  }
+
+  def testTailLoopReleasesRegionsPerEvaluation() = ArraySeq(false, true)
+
+  @ParameterizedTest
+  def testTailLoopReleasesRegionsPerEvaluation(missing: Boolean)(implicit ctx: ExecuteContext)
+    : Unit = {
+    // Each evaluation of a TailLoop takes two regions from the pool and must
+    // release them on both the present and the missing exit. Peak usage must
+    // not scale with how many times the loop is evaluated.
+    def sumOfTriangles(n: Int): IR =
+      rangeIR(n)
+        .streamMap { i =>
+          tailLoop(TInt32, i, I32(0)) { case (recur, Seq(x, acc)) =>
+            If(x <= 0, if (missing) NA(TInt32) else acc, recur(FastSeq(x - 1, acc + x)))
+          }.orElse(I32(0))
+        }
+        .sum
+
+    val (_, memUsed) = measuringHighestTotalMemoryUsage(eval(sumOfTriangles(10))(_))
+    val (_, memUsed2) = measuringHighestTotalMemoryUsage(eval(sumOfTriangles(100))(_))
+    assert(memUsed == memUsed2, s"peak usage grew from $memUsed to $memUsed2 bytes")
   }
 
   @Test def freeVariables(implicit ctx: ExecuteContext): Unit = {
@@ -4494,7 +4583,7 @@ class IRSuite {
       )
     )
     val kord: ExtendedOrdering =
-      PartitionBoundOrdering(ctx, pivots.typ.asInstanceOf[TArray].elementType)
+      PartitionBoundOrdering(pivots.typ.asInstanceOf[TArray].elementType)
 
     var dataIdx = 0
 
@@ -4534,6 +4623,60 @@ class IRSuite {
     result.map(_._1).zip(expectedStartsAndEnds).foreach { case (interval, splitterPair) =>
       assert(interval.start.asInstanceOf[Row](0) == splitterPair(0))
       assert(interval.end.asInstanceOf[Row](0) == splitterPair(1))
+    }
+  }
+
+  private def mapChildrenWithEnvBoth(
+    ir: BaseIR
+  )(
+    f: (BaseIR, BindingEnv[Type]) => BaseIR
+  ): Seq[BaseIR] = {
+    val env = BindingEnv.empty[Type]
+    Seq(
+      ir.mapChildrenWithEnv(env)((_, t) => t)(f),
+      ir.mapChildrenWithEnvStackSafe(env)((_, t) => t)((c, e) => StackSafe.done(f(c, e))).run(),
+    )
+  }
+
+  private def mapChildrenWithEnvIRs: Seq[IR] = {
+    val x = Name("x")
+    Seq(
+      MakeStruct(FastSeq("a" -> I32(1), "b" -> I32(2))),
+      Block(FastSeq(Binding(x, I32(1)), Binding(Name("y"), I32(2))), Ref(x, TInt32)),
+    )
+  }
+
+  @Test def mapChildrenWithEnvReturnsNodeWhenNoChildChanges(): Unit =
+    for (ir <- mapChildrenWithEnvIRs)
+      mapChildrenWithEnvBoth(ir)((c, _) => c).foreach(res => assert(res eq ir))
+
+  @Test def mapChildrenWithEnvHoldsEveryNewChild(): Unit =
+    for (ir <- mapChildrenWithEnvIRs) {
+      val children = ir.children.toIndexedSeq
+      val newChildren = children.map(_ => I32(3))
+      val f = (c: BaseIR, _: BindingEnv[Type]) => newChildren(children.indexWhere(_ eq c))
+      mapChildrenWithEnvBoth(ir)(f).foreach { res =>
+        assert(res.children.toIndexedSeq.corresponds(newChildren)(_ eq _))
+      }
+    }
+
+  @Test def mapChildrenWithEnvReadsNewChildTypes(): Unit = {
+    val x = Name("x")
+    val i64s = ToStream(MakeArray(FastSeq(I64(0)), TArray(TInt64)))
+    val irs = Seq(
+      Block(FastSeq(Binding(x, I32(1))), Ref(x, TInt32)),
+      StreamMap(ToStream(MakeArray(FastSeq(I32(0)), TArray(TInt32))), x, Ref(x, TInt32)),
+    )
+    for (ir <- irs) {
+      val seen = mutable.ArrayBuffer.empty[Type]
+      val _ = mapChildrenWithEnvBoth(ir) {
+        case (_: I32, _) => I64(1)
+        case (_: ToStream, _) => i64s
+        case (c, env) =>
+          seen += env.eval.lookup(x)
+          c
+      }
+      assert(seen == Seq(TInt64, TInt64))
     }
   }
 }

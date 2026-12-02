@@ -4,6 +4,7 @@ import collections
 import datetime
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -13,7 +14,7 @@ import traceback
 from contextlib import AsyncExitStack
 from functools import wraps
 from numbers import Number
-from typing import Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar, Union, cast
+from typing import Any, Awaitable, Callable, Collection, Dict, List, NoReturn, Optional, Tuple, TypeVar, cast
 
 import aiohttp
 import aiohttp.web_exceptions
@@ -38,6 +39,7 @@ from gear import (
     Transaction,
     UserData,
     check_csrf_token,
+    cors_allow_hail_services,
     get_authenticator,
     json_request,
     json_response,
@@ -59,6 +61,7 @@ from hailtop.batch_client.globals import MAX_JOB_GROUPS_DEPTH, ROOT_JOB_GROUP_ID
 from hailtop.batch_client.parse import parse_cpu_in_mcpu, parse_memory_in_bytes, parse_storage_in_bytes
 from hailtop.batch_client.types import (
     GetJobGroupResponseV1Alpha,
+    GetJobPreemptionCostsResponseV1Alpha,
     GetJobResponseV1Alpha,
     GetJobsResponseV1Alpha,
     JobListEntryV1Alpha,
@@ -86,9 +89,25 @@ from web_common import (
     web_security_headers_swagger,
 )
 
+from .. import billing_project_management as billing_dao
 from ..batch import batch_record_to_dict, cancel_job_group_in_db, job_group_record_to_dict, job_record_to_dict
 from ..batch_configuration import BATCH_STORAGE_URI, CLOUD, DEFAULT_NAMESPACE, DOCKERHUB_PREFIX, SCOPE
 from ..batch_format_version import BatchFormatVersion
+from ..billing_auth import (
+    BillingPermission,
+    billing_permission_required,
+    grant_from_system_permission,
+    is_global_billing_manager,
+    quote_target,
+    require,
+)
+from ..billing_grants import BillingGrant, BillingProjectTarget, GlobalTarget, QuoteTarget
+from ..billing_project_management import INTERNAL_QUOTE_ID, invariant_violations_as_user_errors, parse_billing_limit
+from ..billing_reporting import (
+    query_billing_breakdown,
+    query_billing_history,
+    query_billing_projects_with_cost,
+)
 from ..cloud.azure.resource_utils import azure_cores_mcpu_to_memory_bytes
 from ..cloud.gcp.resource_utils import GCP_MACHINE_FAMILY, gcp_cores_mcpu_to_memory_bytes
 from ..cloud.resource_utils import (
@@ -96,13 +115,11 @@ from ..cloud.resource_utils import (
     memory_to_worker_type,
     valid_machine_types,
 )
-from ..cloud.utils import ACCEPTABLE_QUERY_JAR_URL_PREFIX
+from ..cloud.utils import ACCEPTABLE_QUERY_JAR_URL_PREFIX, SPARK_ARCHIVE_URL_PREFIX
 from ..exceptions import (
     BatchOperationAlreadyCompletedError,
     BatchUserError,
-    ClosedBillingProjectError,
     InvalidBillingLimitError,
-    NonExistentBillingProjectError,
     NonExistentJobGroupError,
     NonExistentUserError,
     QueryError,
@@ -110,6 +127,7 @@ from ..exceptions import (
 from ..file_store import FileStore
 from ..globals import (
     BATCH_FORMAT_VERSION,
+    DEFAULT_SPARK_VERSION,
     HTTP_CLIENT_MAX_SIZE,
     RESERVED_STORAGE_GB_PER_CORE,
     complete_states,
@@ -119,13 +137,14 @@ from ..resource_usage import ResourceUsageMonitor
 from ..spec_writer import SpecWriter
 from ..utils import (
     add_metadata_to_request,
-    query_billing_projects_with_cost,
-    query_billing_projects_without_cost,
     regions_bits_rep_to_regions,
     regions_to_bits_rep,
     rewrite_dockerhub_image,
     unavailable_if_frozen,
 )
+from ..worker_api_auth import worker_api_headers
+from .job_list_api import JOB_LIST_CONCURRENCY, job_list_response
+from .job_preemption_costs import get_job_preemption_costs
 from .query import (
     CURRENT_QUERY_VERSION,
     parse_job_group_jobs_query_v1,
@@ -273,7 +292,8 @@ async def _handle_ui_error(
     session: aiohttp_session.Session, f: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs
 ) -> T:
     try:
-        return await f(*args, **kwargs)
+        with invariant_violations_as_user_errors():
+            return await f(*args, **kwargs)
     except KeyError as e:
         set_message(session, str(e), 'error')
         log.info(f'ui error: KeyError {e}')
@@ -290,7 +310,8 @@ async def _handle_ui_error(
 
 async def _handle_api_error(f: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs) -> Optional[T]:
     try:
-        return await f(*args, **kwargs)
+        with invariant_violations_as_user_errors():
+            return await f(*args, **kwargs)
     except BatchOperationAlreadyCompletedError as e:
         log.info(e.message)
         return None
@@ -385,6 +406,75 @@ async def _query_batch_jobs_for_billing(request, batch_id):
         last_job_id = jobs[-1]['job_id']
 
     return jobs, last_job_id
+
+
+async def _json_body(request: web.Request, *, required: bool = True) -> Dict[str, Any]:
+    """Read a JSON object request body, rejecting malformed input with a 400 rather than a 500.
+
+    If not required, a request with no body is treated as an empty object.
+    """
+    if not required and not request.body_exists:
+        return {}
+    try:
+        body = await request.json()
+    except ValueError as e:  # covers JSONDecodeError, UnicodeDecodeError and oversized ints
+        raise web.HTTPBadRequest(reason='Request body must be valid JSON.') from e
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(reason='Request body must be a JSON object.')
+    return body
+
+
+# Column widths for the free-text fields accepted by the billing API (see batch/sql/122-billing-quotes.sql).
+_MAX_TEXT_FIELD_LENGTHS = {
+    'comment': 1000,
+    'description': 1000,
+    'quote_number': 100,
+    'cost_object': 255,
+    'pi_name': 255,
+    'pm_designee': 255,
+}
+_MAX_QUOTE_NAME_LENGTH = 100
+
+
+def _reject_unknown_keys(body: Dict[str, Any], allowed: Collection[str]) -> None:
+    # A misspelled key would otherwise be ignored and the request would report success without changing anything.
+    unknown = sorted(set(body) - set(allowed))
+    if unknown:
+        raise web.HTTPBadRequest(reason=f'Unknown fields: {", ".join(unknown)}.')
+
+
+def _optional_str(body: Dict[str, Any], key: str) -> Optional[str]:
+    value = body.get(key)
+    if value is not None and not isinstance(value, str):
+        raise web.HTTPBadRequest(reason=f"'{key}' must be a string.")
+    max_length = _MAX_TEXT_FIELD_LENGTHS.get(key)
+    if value is not None and max_length is not None and len(value) > max_length:
+        raise web.HTTPBadRequest(reason=f"'{key}' must be at most {max_length} characters.")
+    return value
+
+
+def _comment_only_body(body: Dict[str, Any]) -> Optional[str]:
+    _reject_unknown_keys(body, ('comment',))
+    return _optional_str(body, 'comment')
+
+
+def _parse_authorized_amount(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise web.HTTPBadRequest(reason=f'Invalid authorized_amount: {value!r}.')
+    try:
+        amount = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise web.HTTPBadRequest(reason=f'Invalid authorized_amount: {value!r}.') from exc
+    if not math.isfinite(amount) or amount < 0:
+        raise web.HTTPBadRequest(reason=f'Invalid authorized_amount: {value!r}.')
+    return amount
+
+
+def _parse_billing_limit_or_400(value: Any) -> Optional[float]:
+    try:
+        return parse_billing_limit(value)
+    except InvalidBillingLimitError as e:
+        raise e.http_response() from e
 
 
 async def _query_job_group_jobs(
@@ -533,6 +623,7 @@ WHERE job_groups.batch_id = %s AND
 
 
 @routes.get('/api/v1alpha/batches/{batch_id}/jobs')
+@cors_allow_hail_services
 @billing_project_users_only()
 @add_metadata_to_request
 async def get_batch_jobs_v1(request: web.Request, _, batch_id: int) -> web.Response:
@@ -628,7 +719,8 @@ async def _get_job_record(app, batch_id, job_id):
 
     record = await db.select_and_fetchone(
         """
-SELECT jobs.state, jobs.spec, ip_address, format_version, jobs.attempt_id, t.attempt_id AS last_cancelled_attempt_id
+SELECT jobs.state, jobs.spec, ip_address, instances.token AS instance_token, format_version, jobs.attempt_id,
+  t.attempt_id AS last_cancelled_attempt_id
 FROM jobs
 INNER JOIN batches
   ON jobs.batch_id = batches.id
@@ -687,13 +779,16 @@ def attempt_id_from_spec(record) -> Optional[str]:
     return record['attempt_id'] or record['last_cancelled_attempt_id']
 
 
-async def _get_job_container_log_from_worker(client_session, batch_id, job_id, container, ip_address) -> bytes:
+async def _get_job_container_log_from_worker(
+    client_session, batch_id, job_id, container, ip_address, instance_token
+) -> bytes:
     try:
         return await retry_transient_errors(
             client_session.get_read,
             f'http://{ip_address}:5000/api/v1alpha/batches/{batch_id}/jobs/{job_id}/log/{container}',
+            headers=worker_api_headers(instance_token),
         )
-    except aiohttp.ClientResponseError:
+    except Exception:
         log.exception(f'while getting log for {(batch_id, job_id)}')
         return b'ERROR: encountered a problem while fetching the log'
 
@@ -730,7 +825,12 @@ async def _get_job_container_log(
 
     if use_worker:
         return await _get_job_container_log_from_worker(
-            app[CommonAiohttpAppKeys.CLIENT_SESSION], batch_id, job_id, container, job_record['ip_address']
+            app[CommonAiohttpAppKeys.CLIENT_SESSION],
+            batch_id,
+            job_id,
+            container,
+            job_record['ip_address'],
+            job_record['instance_token'],
         )
     else:
         return await _read_job_container_log_from_cloud_storage(
@@ -785,12 +885,13 @@ async def _get_job_resource_usage_from_record(
             data = await retry_transient_errors(
                 client_session.get_read_json,
                 f'http://{record["ip_address"]}:5000/api/v1alpha/batches/{batch_id}/jobs/{job_id}/resource_usage',
+                headers=worker_api_headers(record['instance_token']),
             )
             return {
                 task: ResourceUsageMonitor.decode_to_df(base64.b64decode(encoded_df))
                 for task, encoded_df in data.items()
             }
-        except aiohttp.ClientResponseError:
+        except Exception:
             log.exception(f'while getting resource usage for {(batch_id, job_id)}')
             return {task: None for task in tasks}
     else:
@@ -914,11 +1015,15 @@ async def _get_full_job_status(app, record):
         return await retry_transient_errors(
             client_session.get_read_json,
             f'http://{ip_address}:5000/api/v1alpha/batches/{batch_id}/jobs/{job_id}/status',
+            headers=worker_api_headers(record['instance_token']),
         )
     except aiohttp.ClientResponseError as e:
-        if e.status == 404:
-            return None
-        raise
+        if e.status != 404:
+            log.exception(f'while getting status for {(batch_id, job_id)}')
+        return None
+    except Exception:
+        log.exception(f'while getting status for {(batch_id, job_id)}')
+        return None
 
 
 @routes.get('/api/v1alpha/batches/{batch_id}/jobs/{job_id}/log')
@@ -1017,6 +1122,7 @@ async def _query_batches(request, user: str, q: str, version: int, last_batch_id
 
 
 @routes.get('/api/v1alpha/batches')
+@cors_allow_hail_services
 @auth.authenticated_users_only()
 @add_metadata_to_request
 async def get_batches_v1(request, userdata):  # pylint: disable=unused-argument
@@ -1199,7 +1305,6 @@ async def _create_job_group(
     user: str,
     attributes: Optional[Dict[str, str]],
     cancel_after_n_failures: Optional[int],
-    callback: Optional[str],
     timestamp: int,
     parent_job_group_id: int,
 ):
@@ -1219,8 +1324,8 @@ WHERE job_group_self_and_ancestors.batch_id = %s AND job_group_self_and_ancestor
 
     await tx.execute_insertone(
         """
-INSERT INTO job_groups (batch_id, job_group_id, `user`, attributes, cancel_after_n_failures, state, n_jobs, time_created, time_completed, callback, update_id)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+INSERT INTO job_groups (batch_id, job_group_id, `user`, attributes, cancel_after_n_failures, state, n_jobs, time_created, time_completed, update_id)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
 """,
         (
             batch_id,
@@ -1232,7 +1337,6 @@ VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
             0,
             timestamp,
             timestamp,
-            callback,
             update_id,
         ),
         query_name='insert_job_group',
@@ -1252,6 +1356,10 @@ WHERE batch_id = %s AND job_group_id = %s;
             query_name='insert_job_group_ancestors',
         )
 
+        # a parent contributes at least its self-row, so zero rows copied
+        # means the parent has not been created
+        if n_rows_inserted == 0:
+            raise web.HTTPBadRequest(reason=f'job group parent {parent_job_group_id} does not exist')
         if n_rows_inserted > MAX_JOB_GROUPS_DEPTH:
             raise web.HTTPBadRequest(reason='job group exceeded the maximum level of nesting')
 
@@ -1289,11 +1397,9 @@ async def _create_job_groups(db: Database, batch_id: int, update_id: int, user: 
 
     @transaction(db)
     async def insert(tx):
-        job_group_ids = [spec['job_group_id'] for spec in job_group_specs]
-        log.info(f'JobGroupOrdering: _create_job_groups {batch_id=} {update_id=} start {job_group_ids=}')
-        record = await tx.execute_and_fetchone(
+        update = await tx.execute_and_fetchone(
             """
-SELECT `state`, format_version, `committed`, start_job_group_id
+SELECT `state`, format_version, `committed`, start_job_group_id, batch_updates.n_job_groups
 FROM batch_updates
 INNER JOIN batches ON batch_updates.batch_id = batches.id
 WHERE batch_updates.batch_id = %s AND batch_updates.update_id = %s AND `user` = %s AND NOT deleted
@@ -1302,31 +1408,44 @@ LOCK IN SHARE MODE;
             (batch_id, update_id, user),
         )
 
-        if not record:
+        if not update:
             raise web.HTTPNotFound()
-        if record['committed']:
+        if update['committed']:
             raise web.HTTPBadRequest(reason=f'update {update_id} is already committed')
 
-        start_job_group_id = record['start_job_group_id']
-        log.info(f'JobGroupOrdering: select1 {batch_id=} {update_id=} -> {start_job_group_id=}')
+        n_allocated_job_groups = update['n_job_groups']
+        first_in_update_job_group_id = job_group_specs[0]['job_group_id']
+        last_in_update_job_group_id = job_group_specs[-1]['job_group_id']
+        if first_in_update_job_group_id < 1 or last_in_update_job_group_id > n_allocated_job_groups:
+            raise web.HTTPBadRequest(
+                reason=f'job group ids [{first_in_update_job_group_id}, {last_in_update_job_group_id}] are out of range '
+                f'[1, {n_allocated_job_groups}] allocated by update {update_id}'
+            )
 
-        last_inserted_job_group_id = await tx.execute_and_fetchone(
+        start_job_group_id = update['start_job_group_id']
+        first_new_job_group_id = start_job_group_id + first_in_update_job_group_id - 1
+        last_new_job_group_id = start_job_group_id + last_in_update_job_group_id - 1
+
+        # specs are validated to have contiguous ids, so a range count equal to
+        # len(job_group_specs) means every spec in this request was inserted
+        n_existing = await tx.execute_and_fetchone(
             """
-SELECT job_group_id
+SELECT COUNT(*) AS n
 FROM job_groups
-WHERE batch_id = %s
-ORDER BY job_group_id DESC
-LIMIT 1
-FOR UPDATE;
+WHERE batch_id = %s AND update_id = %s AND job_group_id BETWEEN %s AND %s;
 """,
-            (batch_id,),
+            (batch_id, update_id, first_new_job_group_id, last_new_job_group_id),
         )
 
-        next_job_group_id = start_job_group_id + job_group_specs[0]['job_group_id'] - 1
-        last_i_j_g_id = last_inserted_job_group_id['job_group_id']
-        log.info(f'JobGroupOrdering: select2 {batch_id=} {update_id=} -> {last_i_j_g_id=} ({next_job_group_id=})')
-        if next_job_group_id != last_inserted_job_group_id['job_group_id'] + 1:
-            raise web.HTTPBadRequest(reason='job group specs were not submitted in order')
+        if n_existing['n'] == len(job_group_specs):
+            # the bunch was already inserted (bunches insert atomically); the
+            # client retried after losing the response
+            return web.Response()
+        if n_existing['n'] != 0:
+            raise web.HTTPBadRequest(
+                reason=f'{n_existing["n"]} of {len(job_group_specs)} job groups '
+                f'in this request already exist in update {update_id}'
+            )
 
         now = time_msecs()
 
@@ -1340,7 +1459,6 @@ FOR UPDATE;
                 parent_job_group_id = start_job_group_id + spec['in_update_parent_id'] - 1
 
             try:
-                log.info(f'JobGroupOrdering: _create_job_group {batch_id=} {update_id=} {job_group_id=}')
                 await _create_job_group(
                     tx,
                     batch_id=batch_id,
@@ -1349,22 +1467,28 @@ FOR UPDATE;
                     user=user,
                     attributes=spec.get('attributes'),
                     cancel_after_n_failures=spec.get('cancel_after_n_failures'),
-                    callback=spec.get('callback'),
                     timestamp=now,
                     parent_job_group_id=parent_job_group_id,
                 )
             except asyncio.CancelledError:
+                raise
+            except (pymysql.err.IntegrityError, pymysql.err.OperationalError, pymysql.err.InternalError):
                 raise
             except Exception as e:
                 raise web.HTTPBadRequest(
                     reason=f'error while inserting job group {spec["job_group_id"]} into batch {batch_id}: {e}'
                 )
 
-        log.info(f'JobGroupOrdering: _create_job_groups {batch_id=} {update_id=} complete')
+        return web.Response()
 
-    await insert()
-
-    return web.Response()
+    try:
+        return await insert()
+    except pymysql.err.IntegrityError as err:
+        if err.args[0] != 1062:  # ER_DUP_ENTRY
+            raise
+        # lost a race with a concurrent retry of this bunch; re-enter to
+        # observe the winner's rows and no-op
+        return await insert()
 
 
 async def _create_jobs(
@@ -1385,7 +1509,7 @@ async def _create_jobs(
 
     record = await db.select_and_fetchone(
         """
-SELECT `state`, format_version, `committed`, start_job_id, start_job_group_id
+SELECT `state`, format_version, `committed`, start_job_id, start_job_group_id, batch_updates.n_jobs
 FROM batch_updates
 INNER JOIN batches ON batch_updates.batch_id = batches.id
 WHERE batch_updates.batch_id = %s AND batch_updates.update_id = %s AND user = %s AND NOT deleted;
@@ -1401,6 +1525,15 @@ WHERE batch_updates.batch_id = %s AND batch_updates.update_id = %s AND user = %s
     batch_format_version = BatchFormatVersion(record['format_version'])
     update_start_job_id = int(record['start_job_id'])
     update_start_job_group_id = int(record['start_job_group_id'])
+
+    n_allocated_jobs = int(record['n_jobs'])
+    in_update_job_ids = [spec['job_id'] for spec in job_specs]
+    min_in_update_id, max_in_update_id = min(in_update_job_ids), max(in_update_job_ids)
+    if min_in_update_id < 1 or max_in_update_id > n_allocated_jobs:
+        raise web.HTTPBadRequest(
+            reason=f'job ids [{min_in_update_id}, {max_in_update_id}] are out of range '
+            f'[1, {n_allocated_jobs}] allocated by update {update_id}'
+        )
 
     spec_writer = SpecWriter(file_store, batch_id)
 
@@ -1505,6 +1638,10 @@ WHERE batch_updates.batch_id = %s AND batch_updates.update_id = %s AND user = %s
                 jar_url = spec['process']['jar_spec']['value']
                 if not jar_url.startswith(ACCEPTABLE_QUERY_JAR_URL_PREFIX):
                     raise web.HTTPBadRequest(reason=f'unacceptable JAR url: {jar_url}')
+
+            spark_version = spec['process'].setdefault('spark_version', DEFAULT_SPARK_VERSION)
+            if not await app[AppKeys.SPARK_ARCHIVE_EXISTENCE_CACHE].lookup(spark_version):
+                raise web.HTTPBadRequest(reason=f'no spark jars archive exists for spark version {spark_version}')
 
         req_memory_bytes: Optional[int]
         if machine_type is None:
@@ -2030,15 +2167,14 @@ WHERE token = %s AND user = %s FOR UPDATE;
         now = time_msecs()
         id = await tx.execute_insertone(
             """
-INSERT INTO batches (userdata, user, billing_project, attributes, callback, n_jobs, time_created, time_completed, token, state, format_version, cancel_after_n_failures, migrated_batch)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+INSERT INTO batches (userdata, user, billing_project, attributes, n_jobs, time_created, time_completed, token, state, format_version, cancel_after_n_failures, migrated_batch)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
 """,
             (
                 json.dumps(userdata),
                 user,
                 billing_project,
                 json.dumps(attributes),
-                batch_spec.get('callback'),
                 0,
                 now,
                 now,
@@ -2059,7 +2195,6 @@ VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
             user=user,
             attributes=attributes,
             cancel_after_n_failures=batch_spec.get('cancel_after_n_failures'),
-            callback=batch_spec.get('callback'),
             timestamp=now,
             parent_job_group_id=ROOT_JOB_GROUP_ID,
         )
@@ -2369,6 +2504,7 @@ WHERE id = %s AND NOT deleted;
 
 
 @routes.get('/api/v1alpha/batches/{batch_id}')
+@cors_allow_hail_services
 @billing_project_users_only()
 @add_metadata_to_request
 async def get_batch(request: web.Request, _, batch_id: int) -> web.Response:
@@ -2482,6 +2618,20 @@ WHERE batches.user = %s AND batches.id = %s AND batch_updates.update_id = %s AND
 async def _commit_update(app: web.Application, batch_id: int, update_id: int, user: str, db: Database):
     client_session = app[CommonAiohttpAppKeys.CLIENT_SESSION]
 
+    record = await db.select_and_fetchone(
+        """
+SELECT n_job_groups,
+  (SELECT COUNT(*) FROM job_groups WHERE batch_id = %s AND update_id = %s) AS n_created
+FROM batch_updates
+WHERE batch_id = %s AND update_id = %s;
+""",
+        (batch_id, update_id, batch_id, update_id),
+    )
+    if record and record['n_created'] != record['n_job_groups']:
+        raise web.HTTPBadRequest(
+            reason=f'wrong number of job groups: expected {record["n_job_groups"]}, actual {record["n_created"]}'
+        )
+
     try:
         now = time_msecs()
         await db.check_call_procedure(
@@ -2519,6 +2669,12 @@ async def delete_batch(request: web.Request, _, batch_id: int) -> web.Response:
 async def ui_batch(request, userdata, batch_id):
     app = request.app
     db: Database = app['db']
+
+    # If the user has enabled the React UI, render the React page:
+    if request.cookies.get('hail_react_ui') == '1':
+        page_context = {'batch_id': batch_id}
+        return await render_template('batch', request, userdata, 'batch_react.html', page_context)
+
     batch = await _get_batch(app, batch_id)
 
     q = request.query.get('q', '')
@@ -2623,6 +2779,10 @@ async def ui_delete_batch(request: web.Request, _, batch_id: int) -> NoReturn:
 @auth.authenticated_users_only()
 @catch_ui_error_in_dev
 async def ui_batches(request: web.Request, userdata: UserData) -> web.Response:
+    # If the user has enabled the React UI, render the React page:
+    if request.cookies.get('hail_react_ui') == '1':
+        return await render_template('batch', request, userdata, 'batches_react.html', {})
+
     session = await aiohttp_session.get_session(request)
     user = userdata['username']
     q = request.query.get('q', '')
@@ -2653,6 +2813,7 @@ SELECT jobs.*
      , user
      , billing_project
      , ip_address
+     , instances.token AS instance_token
      , format_version
      , t.attempt_id AS last_cancelled_attempt_id
      , attempts.end_time
@@ -2730,10 +2891,11 @@ async def _get_attempts(app, batch_id, job_id):
 
     attempts = db.select_and_fetchall(
         """
-SELECT attempts.*
+SELECT attempts.*, instances.location
 FROM jobs
 INNER JOIN batches ON jobs.batch_id = batches.id
 LEFT JOIN attempts ON jobs.batch_id = attempts.batch_id and jobs.job_id = attempts.job_id
+LEFT JOIN instances ON attempts.instance_name = instances.name
 WHERE jobs.batch_id = %s AND NOT deleted AND jobs.job_id = %s;
 """,
         (batch_id, job_id),
@@ -2784,6 +2946,15 @@ async def get_attempts(request: web.Request, _, batch_id: int) -> web.Response:
     return json_response(attempts)
 
 
+@routes.get('/api/v2alpha/batches/{batch_id}/job-list')
+@billing_project_users_only()
+@add_metadata_to_request
+async def get_job_list_v2(request: web.Request, _, batch_id: int) -> web.Response:
+    db: Database = request.app['db']
+    resp = await job_list_response(db, batch_id, request.query, request.app['job_list_semaphore'])
+    return json_response(resp)
+
+
 @routes.get('/api/v1alpha/batches/{batch_id}/jobs/{job_id}')
 @billing_project_users_only()
 @add_metadata_to_request
@@ -2791,6 +2962,18 @@ async def get_job(request: web.Request, _, batch_id: int) -> web.Response:
     job_id = int(request.match_info['job_id'])
     status = await _get_job(request.app, batch_id, job_id)
     return json_response(status)
+
+
+async def _get_job_preemption_costs(app, batch_id: int, job_id: int) -> GetJobPreemptionCostsResponseV1Alpha:
+    record = await _get_job_record(app, batch_id, job_id)
+    return await get_job_preemption_costs(app['db'], batch_id, job_id, record['state'], record['attempt_id'])
+
+
+@routes.get('/api/v1alpha/batches/{batch_id}/jobs/{job_id}/preemption_costs')
+@billing_project_users_only()
+async def api_get_job_preemption_costs(request: web.Request, _, batch_id: int) -> web.Response:
+    job_id = int(request.match_info['job_id'])
+    return json_response(await _get_job_preemption_costs(request.app, batch_id, job_id))
 
 
 @routes.get('/api/v1alpha/batches/{batch_id}/jobs/{job_id}/resource_usage')
@@ -3063,7 +3246,11 @@ async def ui_get_jvm_profile(request: web.Request, _, batch_id: int) -> web.Resp
     profile = await _get_jvm_profile(app, batch_id, job_id)
     if profile is None:
         raise web.HTTPNotFound()
-    return web.Response(text=profile, content_type='text/html')
+    return web.Response(
+        text=profile,
+        content_type='text/html',
+        headers={'Content-Disposition': f'attachment; filename="{batch_id}_{job_id}_jvm_profile.html"'},
+    )
 
 
 @routes.get('/batches/{batch_id}/jobs/{job_id}')
@@ -3083,11 +3270,12 @@ async def ui_get_job(request, userdata, batch_id):
         return await render_template('batch', request, userdata, 'job_react.html', page_context)
 
     # Otherwise: old server-side style rendering:
-    job, attempts, job_log_bytes, resource_usage = await asyncio.gather(
+    job, attempts, job_log_bytes, resource_usage, preemption_costs = await asyncio.gather(
         _get_job(app, batch_id, job_id),
         _get_attempts(app, batch_id, job_id),
         _get_job_log(app, batch_id, job_id),
         _get_job_resource_usage(app, batch_id, job_id),
+        _get_job_preemption_costs(app, batch_id, job_id),
     )
 
     job = cast(Dict[str, Any], job)
@@ -3166,6 +3354,16 @@ async def ui_get_job(request, userdata, batch_id):
             resources['actual_cpu'] = cores
             del resources['cores_mcpu']
 
+        spec_regions = job['spec'].get('regions') if job.get('spec') else None
+        if spec_regions:
+            resources['req_regions'] = ', '.join(spec_regions)
+
+        original_status = job.get('status')
+        if original_status:
+            actual_region = original_status.get('region')
+            if actual_region:
+                resources['actual_region'] = actual_region
+
     # Not all logs will be proper utf-8 but we attempt to show them as
     # str or else Jinja will present them surrounded by b''
     job_log_strings_or_bytes = {}
@@ -3191,6 +3389,11 @@ async def ui_get_job(request, userdata, batch_id):
             resource_usage, memory_limit_bytes, io_storage_limit_bytes, non_io_storage_limit_bytes
         ),
         'has_jvm_profile': has_jvm_profile,
+        # the retried row is shown only when there was retried cost
+        'retried_attempts_cost': (
+            cost_str(preemption_costs['retried_attempts_cost']) if preemption_costs['retried_attempts_cost'] else None
+        ),
+        'projected_nonpreemptible_cost': cost_str(preemption_costs['projected_nonpreemptible_cost']),
     }
 
     return await render_template('batch', request, userdata, 'job.html', page_context)
@@ -3213,12 +3416,11 @@ async def ui_get_billing_limits(request, userdata):
     app = request.app
     db: Database = app['db']
 
-    if not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False):
-        user = userdata['username']
-    else:
-        user = None
-
-    billing_projects = await query_billing_projects_with_cost(db, user=user)
+    billing_projects = await query_billing_projects_with_cost(
+        db,
+        caller=userdata['username'],
+        restrict_to_caller=not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False),
+    )
 
     open_billing_projects = [bp for bp in billing_projects if bp['status'] == 'open']
     closed_billing_projects = [bp for bp in billing_projects if bp['status'] == 'closed']
@@ -3230,58 +3432,30 @@ async def ui_get_billing_limits(request, userdata):
     return await render_template('batch', request, userdata, 'billing_limits.html', page_context)
 
 
-def _parse_billing_limit(limit: Optional[Union[str, float, int]]) -> Optional[float]:
-    assert isinstance(limit, (str, float, int)) or limit is None, (limit, type(limit))
-
-    if limit == 'None' or limit is None:
-        return None
-    try:
-        parsed_limit = float(limit)
-        assert parsed_limit >= 0
-        return parsed_limit
-    except (AssertionError, ValueError) as e:
-        raise InvalidBillingLimitError(limit) from e
-
-
-async def _edit_billing_limit(db, billing_project, limit):
-    limit = _parse_billing_limit(limit)
-
-    @transaction(db)
-    async def insert(tx):
-        row = await tx.execute_and_fetchone(
-            """
-SELECT billing_projects.name as billing_project,
-    billing_projects.`status` as `status`
-FROM billing_projects
-WHERE billing_projects.name_cs = %s AND billing_projects.`status` != 'deleted'
-FOR UPDATE;
-        """,
-            (billing_project,),
-        )
-        if row is None:
-            raise NonExistentBillingProjectError(billing_project)
-
-        if row['status'] == 'closed':
-            raise ClosedBillingProjectError(billing_project)
-
-        await tx.execute_update(
-            """
-UPDATE billing_projects SET `limit` = %s WHERE name_cs = %s;
-""",
-            (limit, billing_project),
-        )
-
-    await insert()
+async def _edit_billing_limit(db: Database, userdata: UserData, billing_project: str, limit) -> None:
+    # Legacy route, authorized by a system permission: goes through the DB layer so the change is checked and audited.
+    target = BillingProjectTarget(billing_project)
+    permission = SystemPermission.UPDATE_ALL_BILLING_PROJECTS
+    await billing_dao.patch_billing_project(
+        db,
+        billing_project,
+        {'limit': limit},
+        grant_from_system_permission(userdata, permission, BillingPermission.EDIT_BP_METADATA, target),
+        limit_grant=grant_from_system_permission(userdata, permission, BillingPermission.EDIT_BP_LIMIT, target),
+        unlimited_grant=grant_from_system_permission(
+            userdata, permission, BillingPermission.SET_UNLIMITED, GlobalTarget()
+        ),
+    )
 
 
 @routes.post('/api/v1alpha/billing_limits/{billing_project}/edit')
 @auth.authenticated_users_with_permission(SystemPermission.UPDATE_ALL_BILLING_PROJECTS, redirect=False)
-async def post_edit_billing_limits(request: web.Request, _: UserData) -> web.Response:
+async def post_edit_billing_limits(request: web.Request, userdata: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
     data = await json_request(request)
     limit = data['limit']
-    await _handle_api_error(_edit_billing_limit, db, billing_project, limit)
+    await _handle_api_error(_edit_billing_limit, db, userdata, billing_project, limit)
     return json_response({'billing_project': billing_project, 'limit': limit})
 
 
@@ -3289,14 +3463,14 @@ async def post_edit_billing_limits(request: web.Request, _: UserData) -> web.Res
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.UPDATE_ALL_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_edit_billing_limits_ui(request: web.Request, _) -> NoReturn:
+async def post_edit_billing_limits_ui(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
     post = await request.post()
     limit = post['limit']
     session = await aiohttp_session.get_session(request)
     try:
-        await _handle_ui_error(session, _edit_billing_limit, db, billing_project, limit)
+        await _handle_ui_error(session, _edit_billing_limit, db, userdata, billing_project, limit)
         set_message(session, f'Modified limit {limit} for billing project {billing_project}.', 'info')  # type: ignore
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_limits'))  # pylint: disable=lost-exception
@@ -3335,40 +3509,7 @@ async def _query_billing(request: web.Request, user: Optional[str] = None) -> Tu
     if end is not None and start > end:
         return await parse_error('Invalid search; start must be earlier than end.')
 
-    where_conditions = [
-        "billing_projects.`status` != 'deleted'",
-        "billing_date >= %s",
-    ]
-    where_args: List[Any] = [start]
-
-    if end is not None:
-        where_conditions.append("billing_date <= %s")
-        where_args.append(end)
-
-    if user is not None:
-        where_conditions.append("`user` = %s")
-        where_args.append(user)
-
-    sql = f"""
-SELECT
-  billing_project,
-  `user`,
-  COALESCE(SUM(`usage` * rate), 0) AS cost
-FROM (
-  SELECT billing_project, `user`, resource_id, CAST(COALESCE(SUM(`usage`), 0) AS SIGNED) AS `usage`
-  FROM aggregated_billing_project_user_resources_by_date_v3
-  LEFT JOIN billing_projects ON billing_projects.name = aggregated_billing_project_user_resources_by_date_v3.billing_project
-  WHERE {' AND '.join(where_conditions)}
-  GROUP BY billing_project, `user`, resource_id
-) AS t
-LEFT JOIN resources ON resources.resource_id = t.resource_id
-GROUP BY billing_project, `user`;
-"""
-
-    sql_args = where_args
-
-    billing = [record async for record in db.select_and_fetchall(sql, sql_args)]
-
+    billing = await query_billing_history(db, start, end, user=user)
     return (billing, start_query, end_query)
 
 
@@ -3431,11 +3572,18 @@ async def api_get_billing(request, userdata):
         user = None
     billing, _, _ = await _query_billing(request, user=user)
     return json_response([
-        {'billing_project': r['billing_project'], 'user': r['user'], 'total_spent': r['cost']} for r in billing
+        {
+            'billing_project': r['billing_project'],
+            'user': r['user'],
+            'quote_name': r['quote_name'],
+            'total_spent': r['cost'],
+        }
+        for r in billing
     ])
 
 
 @routes.get('/api/v1alpha/billing_breakdown')
+@cors_allow_hail_services
 @auth.authenticated_users_only()
 async def api_get_billing_breakdown(request: web.Request, userdata) -> web.Response:
     db: Database = request.app['db']
@@ -3461,41 +3609,11 @@ async def api_get_billing_breakdown(request: web.Request, userdata) -> web.Respo
     if start > end:
         raise web.HTTPBadRequest(reason="start must be earlier than or equal to end.")
 
-    is_billing_manager = userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False)
+    user: Optional[str] = None
+    if not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False):
+        user = userdata['username']
 
-    where = [
-        "billing_projects.`status` != 'deleted'",
-        'billing_date >= %s',
-        'billing_date <= %s',
-    ]
-    args: List[Any] = [start, end]
-
-    if not is_billing_manager:
-        where.append('`user` = %s')
-        args.append(userdata['username'])
-
-    sql = f"""
-SELECT billing_project, `user`, resources.resource, COALESCE(SUM(`usage` * rate), 0) AS cost
-FROM (
-  SELECT billing_project, `user`, resource_id, CAST(COALESCE(SUM(`usage`), 0) AS SIGNED) AS `usage`
-  FROM aggregated_billing_project_user_resources_by_date_v3
-  LEFT JOIN billing_projects ON billing_projects.name = aggregated_billing_project_user_resources_by_date_v3.billing_project
-  WHERE {' AND '.join(where)}
-  GROUP BY billing_project, `user`, resource_id
-) AS t
-LEFT JOIN resources ON resources.resource_id = t.resource_id
-GROUP BY billing_project, `user`, resources.resource
-HAVING cost > 0;
-"""
-    rows = [
-        {
-            'billing_project': r['billing_project'],
-            'user': r['user'],
-            'resource': r['resource'],
-            'cost': float(r['cost']),
-        }
-        async for r in db.select_and_fetchall(sql, args)
-    ]
+    rows = await query_billing_breakdown(db, start, end, user=user)
     return json_response(rows)
 
 
@@ -3506,12 +3624,11 @@ HAVING cost > 0;
 async def ui_get_billing_projects(request, userdata):
     db: Database = request.app['db']
 
-    if not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False):
-        user = userdata['username']
-    else:
-        user = None
-
-    billing_projects = await query_billing_projects_without_cost(db, user=user)
+    billing_projects = await query_billing_projects_with_cost(
+        db,
+        caller=userdata['username'],
+        restrict_to_caller=not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False),
+    )
     page_context = {
         'billing_projects': [{**p, 'size': len(p['users'])} for p in billing_projects if p['status'] == 'open'],
         'closed_projects': [p for p in billing_projects if p['status'] == 'closed'],
@@ -3524,16 +3641,17 @@ async def ui_get_billing_projects(request, userdata):
 async def get_billing_projects(request, userdata):
     db: Database = request.app['db']
 
-    if not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False):
-        user = userdata['username']
-    else:
-        user = None
-
     status = request.query.get('status')
     if status is not None and status not in ('open', 'closed'):
         raise web.HTTPBadRequest(reason=f"Invalid value for status '{status}'; must be 'open' or 'closed'.")
 
-    billing_projects = await query_billing_projects_with_cost(db, user=user, status=status)
+    billing_projects = await query_billing_projects_with_cost(
+        db,
+        caller=userdata['username'],
+        restrict_to_caller=not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False),
+        status=status,
+        is_global_bm=is_global_billing_manager(userdata),
+    )
     return json_response(billing_projects)
 
 
@@ -3542,365 +3660,596 @@ async def get_billing_projects(request, userdata):
 async def get_billing_project(request, userdata):
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
+    username = userdata['username']
+    is_global_bm = is_global_billing_manager(userdata)
 
-    if not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False):
-        user = userdata['username']
-    else:
-        user = None
-
-    billing_projects = await query_billing_projects_with_cost(db, user=user, billing_project=billing_project)
+    billing_projects = await query_billing_projects_with_cost(
+        db,
+        caller=username,
+        restrict_to_caller=not userdata['system_permissions'].get(SystemPermission.READ_ALL_BILLING_PROJECTS, False),
+        billing_project=billing_project,
+        is_global_bm=is_global_bm,
+    )
 
     if not billing_projects:
         raise web.HTTPForbidden(reason=f'Unknown Hail Batch billing project {billing_project}.')
 
     assert len(billing_projects) == 1
-    return json_response(billing_projects[0])
-
-
-async def _remove_user_from_billing_project(db, billing_project, user):
-    @transaction(db)
-    async def delete(tx):
-        row = await tx.execute_and_fetchone(
-            """
-SELECT billing_projects.name_cs as billing_project,
-  billing_projects.`status` as `status`,
-  `user`
-FROM billing_projects
-LEFT JOIN (
-  SELECT billing_project_users.* FROM billing_project_users
-  LEFT JOIN billing_projects ON billing_projects.name = billing_project_users.billing_project
-  WHERE billing_projects.name_cs = %s AND user_cs = %s
-  FOR UPDATE
-) AS t ON billing_projects.name = t.billing_project
-WHERE billing_projects.name_cs = %s;
-""",
-            (billing_project, user, billing_project),
-        )
-        if not row:
-            raise NonExistentBillingProjectError(billing_project)
-        assert row['billing_project'] == billing_project
-
-        if row['status'] in {'closed', 'deleted'}:
-            raise BatchUserError(
-                f'Billing project {billing_project} has been closed or deleted and cannot be modified.', 'error'
-            )
-
-        if row['user'] is None:
-            raise BatchOperationAlreadyCompletedError(
-                f'User {user} is not in billing project {billing_project}.', 'info'
-            )
-
-        await tx.just_execute(
-            """
-DELETE billing_project_users FROM billing_project_users
-LEFT JOIN billing_projects ON billing_projects.name = billing_project_users.billing_project
-WHERE billing_projects.name_cs = %s AND user_cs = %s;
-""",
-            (billing_project, user),
-        )
-
-    await delete()
+    bp = billing_projects[0]
+    bp['billing_role'] = await billing_dao.get_billing_role_for_bp(db, username, is_global_bm, billing_project)
+    return json_response(bp)
 
 
 @routes.post('/billing_projects/{billing_project}/users/{user}/remove')
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_billing_projects_remove_user(request: web.Request, _) -> NoReturn:
+async def post_billing_projects_remove_user(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
     user = request.match_info['user']
+    grant = grant_from_system_permission(
+        userdata,
+        SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS,
+        BillingPermission.MANAGE_BP_MEMBERS,
+        BillingProjectTarget(billing_project),
+    )
 
     session = await aiohttp_session.get_session(request)
     try:
-        await _handle_ui_error(session, _remove_user_from_billing_project, db, billing_project, user)
+        await _handle_ui_error(session, billing_dao.remove_billing_project_user, db, billing_project, user, grant)
         set_message(session, f'Removed user {user} from billing project {billing_project}.', 'info')
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_projects'))  # pylint: disable=lost-exception
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/users/{user}/remove')
-@auth.authenticated_users_with_permission(SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS, redirect=False)
-async def api_get_billing_projects_remove_user(request: web.Request, _: UserData) -> web.Response:
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.VIEW_BP)
+async def api_get_billing_projects_remove_user(request: web.Request, userdata: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
     user = request.match_info['user']
-    await _handle_api_error(_remove_user_from_billing_project, db, billing_project, user)
+    # Anyone who can see a billing project can leave it; removing someone else needs MANAGE_BP_MEMBERS.
+    grant = request['billing_grant']
+    if user != userdata['username']:
+        grant = await require(db, userdata, BillingPermission.MANAGE_BP_MEMBERS, BillingProjectTarget(billing_project))
+    comment = _comment_only_body(await _json_body(request, required=False))
+    await _handle_api_error(billing_dao.remove_billing_project_user, db, billing_project, user, grant, comment)
     return json_response({'billing_project': billing_project, 'user': user})
 
 
-async def _add_user_to_billing_project(request: web.Request, db: Database, billing_project: str, user: str):
+async def _verify_user_exists(request: web.Request, user: str) -> None:
+    """Raise NonExistentUserError if the auth service does not know about user."""
     try:
         session_id = await get_session_id(request)
         assert session_id is not None
         url = deploy_config.url('auth', f'/api/v1alpha/users/{user}')
-        await impersonate_user(session_id, request.app[CommonAiohttpAppKeys.CLIENT_SESSION], url)
+        user_record = await impersonate_user(session_id, request.app[CommonAiohttpAppKeys.CLIENT_SESSION], url)
     except aiohttp.ClientResponseError as e:
         if e.status == 404:
             raise NonExistentUserError(user) from e
         raise
+    # impersonate_user returns None when auth refuses the lookup (401/403), which says nothing about whether the
+    # user exists, so don't let the write go ahead.
+    if user_record is None:
+        raise web.HTTPForbidden(reason=f'Could not verify that user {user} exists.')
 
-    @transaction(db)
-    async def insert(tx):
-        # we want to be case-insensitive here to avoid duplicates with existing records
-        row = await tx.execute_and_fetchone(
-            """
-SELECT billing_projects.name as billing_project,
-    billing_projects.`status` as `status`,
-    user
-FROM billing_projects
-LEFT JOIN (
-  SELECT *
-  FROM billing_project_users
-  LEFT JOIN billing_projects ON billing_projects.name = billing_project_users.billing_project
-  WHERE billing_projects.name_cs = %s AND user = %s
-  FOR UPDATE
-) AS t
-ON billing_projects.name = t.billing_project
-WHERE billing_projects.name_cs = %s AND billing_projects.`status` != 'deleted' LOCK IN SHARE MODE;
-        """,
-            (billing_project, user, billing_project),
-        )
-        if row is None:
-            raise NonExistentBillingProjectError(billing_project)
 
-        if row['status'] == 'closed':
-            raise ClosedBillingProjectError(billing_project)
-
-        if row['user'] is not None:
-            raise BatchOperationAlreadyCompletedError(
-                f'User {user} is already member of billing project {billing_project}.', 'info'
-            )
-
-        await tx.execute_insertone(
-            """
-INSERT INTO billing_project_users(billing_project, user, user_cs)
-VALUES (%s, %s, %s);
-        """,
-            (billing_project, user, user),
-        )
-
-    await insert()
+async def _add_user_to_billing_project(
+    request: web.Request,
+    db: Database,
+    billing_project: str,
+    user: str,
+    grant: BillingGrant,
+    comment: Optional[str] = None,
+):
+    """Verify the user exists via auth service, then insert into billing_project_users."""
+    await _verify_user_exists(request, user)
+    await billing_dao.add_billing_project_user(db, billing_project, user, grant, comment)
 
 
 @routes.post('/billing_projects/{billing_project}/users/add')
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_billing_projects_add_user(request: web.Request, _: UserData) -> NoReturn:
+async def post_billing_projects_add_user(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     post = await request.post()
     user = str(post['user'])
     billing_project = request.match_info['billing_project']
+    grant = grant_from_system_permission(
+        userdata,
+        SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS,
+        BillingPermission.ADD_BP_MEMBER,
+        BillingProjectTarget(billing_project),
+    )
 
     session = await aiohttp_session.get_session(request)
-
     try:
-        await _handle_ui_error(session, _add_user_to_billing_project, request, db, billing_project, user)
+        await _handle_ui_error(session, _add_user_to_billing_project, request, db, billing_project, user, grant)
         set_message(session, f'Added user {user} to billing project {billing_project}.', 'info')  # type: ignore
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_projects'))  # pylint: disable=lost-exception
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/users/{user}/add')
-@auth.authenticated_users_with_permission(SystemPermission.ASSIGN_USERS_TO_ALL_BILLING_PROJECTS, redirect=False)
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.ADD_BP_MEMBER)
 async def api_billing_projects_add_user(request: web.Request, _: UserData) -> web.Response:
     db: Database = request.app['db']
     user = request.match_info['user']
     billing_project = request.match_info['billing_project']
-
-    await _handle_api_error(_add_user_to_billing_project, request, db, billing_project, user)
+    comment = _comment_only_body(await _json_body(request, required=False))
+    await _handle_api_error(
+        _add_user_to_billing_project, request, db, billing_project, user, request['billing_grant'], comment
+    )
     return json_response({'billing_project': billing_project, 'user': user})
-
-
-async def _create_billing_project(db, billing_project):
-    @transaction(db)
-    async def insert(tx):
-        # we want to avoid having billing projects with different cases but the same name
-        row = await tx.execute_and_fetchone(
-            """
-SELECT name_cs, `status`
-FROM billing_projects
-WHERE name = %s
-FOR UPDATE;
-""",
-            (billing_project),
-        )
-        if row is not None:
-            billing_project_cs = row['name_cs']
-            raise BatchOperationAlreadyCompletedError(f'Billing project {billing_project_cs} already exists.', 'info')
-
-        await tx.execute_insertone(
-            """
-INSERT INTO billing_projects(name, name_cs)
-VALUES (%s, %s);
-""",
-            (billing_project, billing_project),
-        )
-
-    await insert()
 
 
 @routes.post('/billing_projects/create')
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.CREATE_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_create_billing_projects(request: web.Request, _: UserData) -> NoReturn:
+async def post_create_billing_projects(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     post = await request.post()
-    billing_project = post['billing_project']
+    billing_project = str(post['billing_project'])
+    grant = grant_from_system_permission(
+        userdata, SystemPermission.CREATE_BILLING_PROJECTS, BillingPermission.CREATE_BP, QuoteTarget(INTERNAL_QUOTE_ID)
+    )
+    unlimited_grant = grant_from_system_permission(
+        userdata, SystemPermission.CREATE_BILLING_PROJECTS, BillingPermission.SET_UNLIMITED, GlobalTarget()
+    )
 
     session = await aiohttp_session.get_session(request)
     try:
-        await _handle_ui_error(session, _create_billing_project, db, billing_project)
+        # Legacy UI path: always uses the INTERNAL quote, no limit
+        await _handle_ui_error(
+            session,
+            billing_dao.create_billing_project,
+            db,
+            billing_project,
+            INTERNAL_QUOTE_ID,
+            None,
+            grant,
+            unlimited_grant=unlimited_grant,
+        )
         set_message(session, f'Added billing project {billing_project}.', 'info')  # type: ignore
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_projects'))  # pylint: disable=lost-exception
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/create')
-@auth.authenticated_users_with_permission(SystemPermission.CREATE_BILLING_PROJECTS, redirect=False)
-async def api_get_create_billing_projects(request: web.Request, _: UserData) -> web.Response:
+@auth.authenticated_users_only()
+async def api_get_create_billing_projects(request: web.Request, userdata: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
-    await _handle_api_error(_create_billing_project, db, billing_project)
+
+    body = await _json_body(request, required=False)
+    _reject_unknown_keys(body, ('quote_name', 'limit', 'description', 'initial_users', 'comment'))
+
+    quote_name = _optional_str(body, 'quote_name')
+    if quote_name is None:
+        # Legacy (pre-quotes) callers, such as global billing managers and auth creating trial billing
+        # projects, may omit the quote and fall back to INTERNAL. Everyone else must choose one explicitly.
+        if not userdata['system_permissions'].get(SystemPermission.CREATE_BILLING_PROJECTS, False):
+            raise web.HTTPBadRequest(reason="'quote_name' is required.")
+        quote_name = 'INTERNAL'
+    limit = _parse_billing_limit_or_400(body.get('limit'))
+    description = _optional_str(body, 'description')
+    initial_users = body.get('initial_users', [])
+    if not isinstance(initial_users, list) or not all(isinstance(u, str) for u in initial_users):
+        raise web.HTTPBadRequest(reason="'initial_users' must be a list of strings.")
+    # user names are compared case-insensitively in billing_project_users
+    if len({u.lower() for u in initial_users}) != len(initial_users):
+        raise web.HTTPBadRequest(reason="'initial_users' must not contain duplicates.")
+    comment = _optional_str(body, 'comment')
+
+    target_quote = await quote_target(db, userdata, quote_name, BillingPermission.CREATE_BP)
+    quote_id = target_quote.quote_id
+
+    grant = await require(db, userdata, BillingPermission.CREATE_BP, target_quote)
+    unlimited_grant = None
+    if limit is None:
+        unlimited_grant = await require(db, userdata, BillingPermission.SET_UNLIMITED, GlobalTarget())
+    # Creating with members must not bypass the restriction on who can add members to a billing project.
+    members_grant = None
+    if initial_users:
+        members_grant = await require(
+            db, userdata, BillingPermission.ADD_BP_MEMBER, BillingProjectTarget(billing_project)
+        )
+
+    # Check every user before creating anything, so a typo fails the whole request.
+    for user in initial_users:
+        await _handle_api_error(_verify_user_exists, request, user)
+
+    await _handle_api_error(
+        billing_dao.create_billing_project,
+        db,
+        billing_project,
+        quote_id,
+        limit,
+        grant,
+        unlimited_grant=unlimited_grant,
+        members_grant=members_grant,
+        initial_users=initial_users,
+        description=description,
+        comment=comment,
+    )
     return json_response(billing_project)
-
-
-async def _close_billing_project(db, billing_project):
-    @transaction(db)
-    async def close_project(tx):
-        row = await tx.execute_and_fetchone(
-            """
-SELECT name_cs, `status`, batches.id as batch_id
-FROM billing_projects
-LEFT JOIN batches
-ON billing_projects.name = batches.billing_project
-AND billing_projects.`status` != 'deleted'
-AND batches.time_completed IS NULL
-AND NOT batches.deleted
-WHERE name_cs = %s
-LIMIT 1
-FOR UPDATE;
-    """,
-            (billing_project,),
-        )
-        if not row:
-            raise NonExistentBillingProjectError(billing_project)
-        assert row['name_cs'] == billing_project
-        if row['status'] == 'closed':
-            raise BatchOperationAlreadyCompletedError(
-                f'Billing project {billing_project} is already closed or deleted.', 'info'
-            )
-        if row['batch_id'] is not None:
-            raise BatchUserError(f'Billing project {billing_project} has running batches.', 'error')
-
-        await tx.execute_update(
-            "UPDATE billing_projects SET `status` = 'closed' WHERE name_cs = %s;", (billing_project,)
-        )
-
-    await close_project()
 
 
 @routes.post('/billing_projects/{billing_project}/close')
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.DELETE_ALL_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_close_billing_projects(request: web.Request, _: UserData) -> NoReturn:
+async def post_close_billing_projects(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
+    grant = grant_from_system_permission(
+        userdata,
+        SystemPermission.DELETE_ALL_BILLING_PROJECTS,
+        BillingPermission.CLOSE_REOPEN_BP,
+        BillingProjectTarget(billing_project),
+    )
 
     session = await aiohttp_session.get_session(request)
     try:
-        await _handle_ui_error(session, _close_billing_project, db, billing_project)
+        await _handle_ui_error(session, billing_dao.close_billing_project, db, billing_project, grant)
         set_message(session, f'Closed billing project {billing_project}.', 'info')
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_projects'))  # pylint: disable=lost-exception
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/close')
-@auth.authenticated_users_with_permission(SystemPermission.DELETE_ALL_BILLING_PROJECTS, redirect=False)
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.CLOSE_REOPEN_BP)
 async def api_close_billing_projects(request: web.Request, _: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
-
-    await _handle_api_error(_close_billing_project, db, billing_project)
+    comment = _comment_only_body(await _json_body(request, required=False))
+    await _handle_api_error(billing_dao.close_billing_project, db, billing_project, request['billing_grant'], comment)
     return json_response(billing_project)
-
-
-async def _reopen_billing_project(db, billing_project):
-    @transaction(db)
-    async def open_project(tx):
-        row = await tx.execute_and_fetchone(
-            "SELECT name_cs, `status` FROM billing_projects WHERE name_cs = %s FOR UPDATE;", (billing_project,)
-        )
-        if not row:
-            raise NonExistentBillingProjectError(billing_project)
-        assert row['name_cs'] == billing_project
-        if row['status'] == 'deleted':
-            raise BatchUserError(f'Billing project {billing_project} has been deleted and cannot be reopened.', 'error')
-        if row['status'] == 'open':
-            raise BatchOperationAlreadyCompletedError(f'Billing project {billing_project} is already open.', 'info')
-
-        await tx.execute_update("UPDATE billing_projects SET `status` = 'open' WHERE name_cs = %s;", (billing_project,))
-
-    await open_project()
 
 
 @routes.post('/billing_projects/{billing_project}/reopen')
 @web_security_headers
 @auth.authenticated_users_with_permission(SystemPermission.UPDATE_ALL_BILLING_PROJECTS, redirect=False)
 @catch_ui_error_in_dev
-async def post_reopen_billing_projects(request: web.Request, _: UserData) -> NoReturn:
+async def post_reopen_billing_projects(request: web.Request, userdata: UserData) -> NoReturn:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
+    grant = grant_from_system_permission(
+        userdata,
+        SystemPermission.UPDATE_ALL_BILLING_PROJECTS,
+        BillingPermission.CLOSE_REOPEN_BP,
+        BillingProjectTarget(billing_project),
+    )
 
     session = await aiohttp_session.get_session(request)
     try:
-        await _handle_ui_error(session, _reopen_billing_project, db, billing_project)
+        await _handle_ui_error(session, billing_dao.reopen_billing_project, db, billing_project, grant)
         set_message(session, f'Re-opened billing project {billing_project}.', 'info')
     finally:
         raise web.HTTPFound(deploy_config.external_url('batch', '/billing_projects'))  # pylint: disable=lost-exception
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/reopen')
-@auth.authenticated_users_with_permission(SystemPermission.UPDATE_ALL_BILLING_PROJECTS, redirect=False)
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.CLOSE_REOPEN_BP)
 async def api_reopen_billing_projects(request: web.Request, _: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
-    await _handle_api_error(_reopen_billing_project, db, billing_project)
+    comment = _comment_only_body(await _json_body(request, required=False))
+    await _handle_api_error(billing_dao.reopen_billing_project, db, billing_project, request['billing_grant'], comment)
     return json_response(billing_project)
-
-
-async def _delete_billing_project(db, billing_project):
-    @transaction(db)
-    async def delete_project(tx):
-        row = await tx.execute_and_fetchone(
-            'SELECT name_cs, `status` FROM billing_projects WHERE name_cs = %s FOR UPDATE;', (billing_project,)
-        )
-        if not row:
-            raise NonExistentBillingProjectError(billing_project)
-        assert row['name_cs'] == billing_project, row
-        if row['status'] == 'deleted':
-            raise BatchOperationAlreadyCompletedError(f'Billing project {billing_project} is already deleted.', 'info')
-        if row['status'] == 'open':
-            raise BatchUserError(f'Billing project {billing_project} is open and cannot be deleted.', 'error')
-
-        await tx.execute_update(
-            "UPDATE billing_projects SET `status` = 'deleted' WHERE name_cs = %s;", (billing_project,)
-        )
-
-    await delete_project()
 
 
 @routes.post('/api/v1alpha/billing_projects/{billing_project}/delete')
 @auth.authenticated_users_with_permission(SystemPermission.DELETE_ALL_BILLING_PROJECTS, redirect=False)
-async def api_delete_billing_projects(request: web.Request, _: UserData) -> web.Response:
+async def api_delete_billing_projects(request: web.Request, userdata: UserData) -> web.Response:
     db: Database = request.app['db']
     billing_project = request.match_info['billing_project']
 
-    await _handle_api_error(_delete_billing_project, db, billing_project)
+    grant = grant_from_system_permission(
+        userdata,
+        SystemPermission.DELETE_ALL_BILLING_PROJECTS,
+        BillingPermission.DELETE_BP,
+        BillingProjectTarget(billing_project),
+    )
+    await _handle_api_error(billing_dao.delete_billing_project, db, billing_project, grant)
     return json_response(billing_project)
+
+
+@routes.patch('/api/v1alpha/billing_projects/{billing_project}')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.EDIT_BP_METADATA)
+async def api_patch_billing_project(request: web.Request, userdata: UserData) -> web.Response:
+    db: Database = request.app['db']
+    billing_project = request.match_info['billing_project']
+    target = BillingProjectTarget(billing_project)
+
+    body = await _json_body(request)
+    _reject_unknown_keys(body, ('limit', 'description', 'comment'))
+    comment = _optional_str(body, 'comment')
+
+    updates: dict = {}
+    limit_grant = None
+    unlimited_grant = None
+    if 'limit' in body:
+        limit_grant = await require(db, userdata, BillingPermission.EDIT_BP_LIMIT, target)
+        updates['limit'] = _parse_billing_limit_or_400(body['limit'])
+        if updates['limit'] is None:
+            unlimited_grant = await require(db, userdata, BillingPermission.SET_UNLIMITED, GlobalTarget())
+    if 'description' in body:
+        updates['description'] = _optional_str(body, 'description')
+
+    await _handle_api_error(
+        billing_dao.patch_billing_project,
+        db,
+        billing_project,
+        updates,
+        request['billing_grant'],
+        limit_grant=limit_grant,
+        unlimited_grant=unlimited_grant,
+        comment=comment,
+    )
+    return json_response({'billing_project': billing_project})
+
+
+_HISTORY_MOVE_WARNING = (
+    "Moving a billing project takes its whole spend history to the destination quote: the destination quote's"
+    " managers see all of it, the source quote's managers no longer do, and the billing project's limit is still"
+    " checked against its all-time spend. Set 'acknowledge_history_move' to true to proceed."
+)
+
+
+@routes.post('/api/v1alpha/billing_projects/{billing_project}/change_quote')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.CHANGE_BP_QUOTE)
+async def api_change_billing_project_quote(request: web.Request, userdata: UserData) -> web.Response:
+    db: Database = request.app['db']
+    billing_project = request.match_info['billing_project']
+    body = await _json_body(request)
+    _reject_unknown_keys(body, ('quote_name', 'acknowledge_history_move', 'comment'))
+    dest_quote_name = _optional_str(body, 'quote_name')
+    comment = _optional_str(body, 'comment')
+    if not dest_quote_name:
+        raise web.HTTPBadRequest(reason="'quote_name' is required.")
+    if body.get('acknowledge_history_move') is not True:
+        raise web.HTTPBadRequest(reason=_HISTORY_MOVE_WARNING)
+
+    dest_target = await quote_target(db, userdata, dest_quote_name, BillingPermission.CHANGE_BP_QUOTE)
+    dest_grant = await require(db, userdata, BillingPermission.CHANGE_BP_QUOTE, dest_target)
+
+    # Authorize against the source quote itself, so the move fails if the billing project changes quote before the
+    # write rather than being authorized by the caller's role on the quote it used to be under.
+    src_quote_id = await billing_dao.get_billing_project_quote_id(db, billing_project)
+    if src_quote_id is None:
+        raise web.HTTPNotFound(reason=f'Billing project {billing_project} does not exist.')
+    src_grant = await require(db, userdata, BillingPermission.CHANGE_BP_QUOTE, QuoteTarget(src_quote_id))
+
+    await _handle_api_error(
+        billing_dao.change_billing_project_quote,
+        db,
+        billing_project,
+        dest_target.quote_id,
+        src_grant,
+        dest_grant,
+        comment,
+    )
+    return json_response({'billing_project': billing_project, 'quote_name': dest_quote_name})
+
+
+@routes.get('/api/v1alpha/billing_projects/{billing_project}/events')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.VIEW_EVENTS)
+async def api_get_billing_project_events(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    billing_project = request.match_info['billing_project']
+    # Global billing managers are granted every billing project, including ones that don't exist. Deleted billing
+    # projects keep their events.
+    if request['billing_role'] == 'global_bm' and not await billing_dao.billing_project_ever_existed(
+        db, billing_project
+    ):
+        raise web.HTTPNotFound(reason=f'Billing project {billing_project} does not exist.')
+    events = await billing_dao.get_billing_project_events(db, billing_project)
+    return json_response(events)
+
+
+# ---------------------------------------------------------------------------
+# Quote API endpoints
+# ---------------------------------------------------------------------------
+
+
+@routes.get('/api/v1alpha/quotes')
+@auth.authenticated_users_only()
+async def list_quotes(request: web.Request, userdata) -> web.Response:
+    db: Database = request.app['db']
+    quotes = await billing_dao.list_quotes_for_user(db, userdata['username'], is_global_billing_manager(userdata))
+    return json_response(quotes)
+
+
+@routes.post('/api/v1alpha/quotes/{name}')
+@auth.authenticated_users_with_permission(SystemPermission.CREATE_QUOTES, redirect=False)
+async def create_quote(request: web.Request, userdata: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    grant = grant_from_system_permission(
+        userdata, SystemPermission.CREATE_QUOTES, BillingPermission.CREATE_QUOTE, GlobalTarget()
+    )
+    if len(quote_name) > _MAX_QUOTE_NAME_LENGTH:
+        raise web.HTTPBadRequest(reason=f'Quote names must be at most {_MAX_QUOTE_NAME_LENGTH} characters.')
+    body = await _json_body(request)
+    _reject_unknown_keys(
+        body,
+        ('cost_object', 'authorized_amount', 'pi_name', 'pm_designee', 'description', 'quote_number', 'comment'),
+    )
+
+    cost_object = _optional_str(body, 'cost_object')
+    if not cost_object:
+        raise web.HTTPBadRequest(reason="'cost_object' is required.")
+
+    authorized_amount_raw = body.get('authorized_amount')
+    if authorized_amount_raw is None or authorized_amount_raw == 'unlimited':
+        raise web.HTTPBadRequest(reason="'authorized_amount' is required. Only the INTERNAL quote is unlimited.")
+    authorized_amount = _parse_authorized_amount(authorized_amount_raw)
+
+    pi_name = _optional_str(body, 'pi_name')
+    pm_designee = _optional_str(body, 'pm_designee')
+    description = _optional_str(body, 'description')
+    quote_number = _optional_str(body, 'quote_number')
+    comment = _optional_str(body, 'comment')
+
+    await _handle_api_error(
+        billing_dao.create_quote,
+        db,
+        quote_name,
+        cost_object,
+        grant,
+        authorized_amount=authorized_amount,
+        pi_name=pi_name,
+        pm_designee=pm_designee,
+        description=description,
+        quote_number=quote_number,
+        comment=comment,
+    )
+    return json_response({'name': quote_name})
+
+
+@routes.get('/api/v1alpha/quotes/{name}')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.VIEW_QUOTE)
+async def get_quote(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    quote = await billing_dao.get_quote(db, quote_name)
+    if quote is None:
+        raise web.HTTPNotFound(reason=f'Unknown quote {quote_name}.')
+    quote['billing_role'] = request['billing_role']
+    return json_response(quote)
+
+
+@routes.patch('/api/v1alpha/quotes/{name}')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.EDIT_QUOTE)
+async def edit_quote(request: web.Request, userdata: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    grant = request['billing_grant']
+    body = await _json_body(request)
+    _reject_unknown_keys(
+        body,
+        ('cost_object', 'authorized_amount', 'pi_name', 'pm_designee', 'description', 'quote_number', 'comment'),
+    )
+    comment = _optional_str(body, 'comment')
+
+    updates: dict = {}
+    amount_grant = None
+    unlimited_grant = None
+    if 'cost_object' in body:
+        cost_object = _optional_str(body, 'cost_object')
+        if not cost_object:
+            raise web.HTTPBadRequest(reason="'cost_object' cannot be empty.")
+        updates['cost_object'] = cost_object
+    for field in ('pi_name', 'pm_designee', 'description', 'quote_number'):
+        if field in body:
+            updates[field] = _optional_str(body, field)
+    if 'authorized_amount' in body:
+        amount_grant = await require(db, userdata, BillingPermission.EDIT_QUOTE_AMOUNT, grant.target)
+        aa = body['authorized_amount']
+        if aa == 'unlimited' or aa is None:
+            updates['authorized_amount'] = None
+            unlimited_grant = await require(db, userdata, BillingPermission.SET_UNLIMITED, GlobalTarget())
+        else:
+            updates['authorized_amount'] = _parse_authorized_amount(aa)
+
+    await _handle_api_error(
+        billing_dao.edit_quote,
+        db,
+        quote_name,
+        updates,
+        grant,
+        amount_grant=amount_grant,
+        unlimited_grant=unlimited_grant,
+        comment=comment,
+    )
+    return json_response({'name': quote_name})
+
+
+@routes.post('/api/v1alpha/quotes/{name}/close')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.CLOSE_QUOTE)
+async def close_quote(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    comment = _comment_only_body(await _json_body(request, required=False))
+
+    await _handle_api_error(billing_dao.close_quote, db, quote_name, request['billing_grant'], comment)
+    return json_response({'name': quote_name})
+
+
+@routes.post('/api/v1alpha/quotes/{name}/reopen')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.CLOSE_QUOTE)
+async def reopen_quote(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    comment = _comment_only_body(await _json_body(request, required=False))
+
+    await _handle_api_error(billing_dao.reopen_quote, db, quote_name, request['billing_grant'], comment)
+    return json_response({'name': quote_name})
+
+
+@routes.post('/api/v1alpha/quotes/{name}/managers')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.ADD_MANAGER)
+async def add_quote_manager(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    body = await _json_body(request)
+    _reject_unknown_keys(body, ('user', 'role', 'comment'))
+    target_user = _optional_str(body, 'user')
+    role = body.get('role', 'manager')
+    comment = _optional_str(body, 'comment')
+    if not target_user:
+        raise web.HTTPBadRequest(reason="'user' is required.")
+    if role not in ('owner', 'manager'):
+        raise web.HTTPBadRequest(reason="'role' must be 'owner' or 'manager'.")
+
+    await _handle_api_error(_verify_user_exists, request, target_user)
+    await _handle_api_error(
+        billing_dao.add_quote_manager, db, quote_name, target_user, role, request['billing_grant'], comment
+    )
+    return json_response({'quote': quote_name, 'user': target_user, 'role': role})
+
+
+@routes.delete('/api/v1alpha/quotes/{name}/managers/{user}')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.MANAGE_MANAGERS)
+async def remove_quote_manager(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    target_user = request.match_info['user']
+    comment = _comment_only_body(await _json_body(request, required=False))
+
+    await _handle_api_error(
+        billing_dao.remove_quote_manager, db, quote_name, target_user, request['billing_grant'], comment
+    )
+    return json_response({'quote': quote_name, 'user': target_user})
+
+
+@routes.get('/api/v1alpha/quotes/{name}/events')
+@auth.authenticated_users_only()
+@billing_permission_required(BillingPermission.VIEW_EVENTS)
+async def get_quote_events(request: web.Request, _: UserData) -> web.Response:
+    db: Database = request.app['db']
+    quote_name = request.match_info['name']
+    events = await billing_dao.get_quote_events(db, quote_name)
+    if events is None:
+        raise web.HTTPNotFound(reason=f'Unknown quote {quote_name}.')
+    return json_response(events)
 
 
 async def _refresh(app):
@@ -4020,9 +4369,12 @@ class BatchFrontEndAccessLogger(AccessLogger):
 
 class AppKeys(CommonAiohttpAppKeys):
     QOB_JAR_RESOLUTION_CACHE = web.AppKey('qob_jar_resolution_cache', TimeLimitedMaxSizeCache[Tuple[str, str], str])
+    SPARK_ARCHIVE_EXISTENCE_CACHE = web.AppKey('spark_archive_existence_cache', TimeLimitedMaxSizeCache[str, bool])
 
 
 async def on_startup(app):
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, dump_all_stacktraces)
+
     exit_stack = AsyncExitStack()
     app['exit_stack'] = exit_stack
 
@@ -4033,6 +4385,7 @@ async def on_startup(app):
     await db.async_init()
     app['db'] = db
     exit_stack.push_async_callback(app['db'].async_close)
+    app['job_list_semaphore'] = asyncio.Semaphore(JOB_LIST_CONCURRENCY)
 
     row = await db.select_and_fetchone("""
 SELECT instance_id, n_tokens, frozen FROM globals;
@@ -4106,6 +4459,13 @@ SELECT instance_id, n_tokens, frozen FROM globals;
         resolve_qob_jar_url, int(1e10), 100, AppKeys.QOB_JAR_RESOLUTION_CACHE._name
     )
 
+    async def spark_archive_exists(spark_version: str) -> bool:
+        return await fs.exists(SPARK_ARCHIVE_URL_PREFIX + '/spark-' + spark_version + '.tar.gz')
+
+    app[AppKeys.SPARK_ARCHIVE_EXISTENCE_CACHE] = TimeLimitedMaxSizeCache(
+        spark_archive_exists, int(1e10), 100, AppKeys.SPARK_ARCHIVE_EXISTENCE_CACHE._name
+    )
+
     app['task_manager'].ensure_future(periodically_call(5, _refresh, app))
 
 
@@ -4134,8 +4494,6 @@ def run():
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-
-    asyncio.get_event_loop().add_signal_handler(signal.SIGUSR1, dump_all_stacktraces)
 
     web.run_app(
         deploy_config.prefix_application(app, 'batch', client_max_size=HTTP_CLIENT_MAX_SIZE),

@@ -2,7 +2,6 @@ package is.hail.expr.ir.lowering
 
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.{toRichIndexedSeq, toRichMap}
 import is.hail.expr.ir.{Memoized => M, _}
 import is.hail.expr.ir.Scope.EVAL
@@ -14,7 +13,7 @@ import is.hail.types.tcoerce
 import is.hail.types.virtual._
 import is.hail.utils._
 
-import scala.collection.immutable.HashSet
+import scala.collection.immutable.{ArraySeq, HashSet}
 import scala.collection.mutable
 
 object Simplify {
@@ -30,6 +29,11 @@ object Simplify {
       case mir: MatrixIR => simplifyMatrix(ctx, mir)
       case bmir: BlockMatrixIR => simplifyBlockMatrix(ctx, bmir)
     }
+
+  // Does child i of ir bind name in eval?
+  private[this] def bindsEval(ir: IR, name: Name, i: Int): Boolean =
+    ChildEnv.get(BindingEnv.empty[Unit].createAgg.createScan, ir, i)((_, _) => ())
+      .eval.contains(name)
 
   private[this] def visitNode[T <: BaseIR](
     transform: (ExecuteContext, T) => Option[T],
@@ -1124,10 +1128,7 @@ object Simplify {
                 bindings.view.drop(i).foreach {
                   case Binding(name, ir: Block, scope) =>
                     if (scope == EVAL) newBindings ++= ir.bindings
-                    else ir.bindings.foreach { case Binding(name, value, s) =>
-                      if (s != EVAL) fatal(s"Simplify: found nested $s binding in $scope")
-                      newBindings += Binding(name, value, scope)
-                    }
+                    else newBindings ++= ir.bindings.map(_.copy(scope = scope))
                     newBindings += Binding(name, ir.body, scope)
                   case binding =>
                     newBindings += binding
@@ -1158,7 +1159,7 @@ object Simplify {
                           .zipWithIndex
                           .forall {
                             case (child: IR, idx) =>
-                              Binds(ir1, name, idx) || allRefsCanBePassedThrough(child)
+                              bindsEval(ir1, name, idx) || allRefsCanBePassedThrough(child)
                             case _ => true
                           }
                     }
@@ -1201,9 +1202,11 @@ object Simplify {
                     )
                   case ta: TableAggregate => ta
                   case ma: MatrixAggregate => ma
-                  case _ => ir1.mapChildrenWithIndex {
-                      case (child: IR, idx) =>
-                        if (Binds(ir1, name, idx)) child else rewrite(child)
+                  case _ =>
+                    ir1.mapChildrenWithEnv(BindingEnv.empty[Unit].createAgg.createScan)((_, _) =>
+                      ()
+                    ) {
+                      case (child: IR, e) => if (e.eval.contains(name)) child else rewrite(child)
                       case (child, _) => child
                     }
                 }
@@ -1410,9 +1413,12 @@ object Simplify {
             Some(TableGetGlobals(c))
 
           case TableMapGlobals(c, newGlobals) =>
-            Some(bindIR(TableGetGlobals(c)) { ref =>
-              Subst(newGlobals, BindingEnv.eval(TableIR.globalName -> ref))
-            })
+            Some(
+              if (ContainsAgg(newGlobals)) TableAggregate(c, newGlobals)
+              else bindIR(TableGetGlobals(c)) { ref =>
+                Subst(newGlobals, BindingEnv.eval(TableIR.globalName -> ref))
+              }
+            )
 
           case TableExplode(c, _) =>
             Some(TableGetGlobals(c))
@@ -1700,7 +1706,7 @@ object Simplify {
 
           case _ =>
             child match {
-              case TableMapGlobals(inner, ng1) =>
+              case TableMapGlobals(inner, ng1) if !ContainsAgg(newGlobals) =>
                 Some(TableMapGlobals(
                   inner,
                   bindIR(ng1)(uid =>
@@ -1848,7 +1854,7 @@ object Simplify {
               else child
             )
 
-          case TableMapGlobals(c, newGlobals) =>
+          case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
             Some(TableMapGlobals(TableHead(c, n), newGlobals))
 
           case TableOrderBy(c, sortFields) // FIXME: https://github.com/hail-is/hail/issues/6234
@@ -1889,7 +1895,7 @@ object Simplify {
           case TableRepartition(c, nPar, shuffle) =>
             Some(TableRepartition(TableTail(c, n), nPar, shuffle))
 
-          case TableMapGlobals(c, newGlobals) =>
+          case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
             Some(TableMapGlobals(TableTail(c, n), newGlobals))
 
           case _ => None
@@ -1986,10 +1992,10 @@ object Simplify {
                 newRow,
               ))
 
-            case TableMapGlobals(c, newRow) =>
+            case TableMapGlobals(c, newGlobals) if !ContainsAgg(newGlobals) =>
               Some(TableMapGlobals(
                 TableFilterIntervals(c, intervals, keep),
-                newRow,
+                newGlobals,
               ))
 
             case TableRename(c, rowMap, globalMap) =>
@@ -2044,10 +2050,7 @@ object Simplify {
               ))
 
             case TableFilterIntervals(c, _i1, keep1) if keep1 == keep =>
-              val ord = PartitionBoundOrdering(
-                ctx,
-                c.typ.keyType,
-              ).intervalEndpointOrdering
+              val ord = PartitionBoundOrdering(c.typ.keyType).intervalEndpointOrdering
               val i1 = Interval.union(_i1, ord)
               val i2 = Interval.union(intervals, ord)
               val merged =
@@ -2083,13 +2086,13 @@ object Simplify {
                   NativeReaderOptions(
                     Interval.union(
                       intervals,
-                      PartitionBoundOrdering(ctx, pt).intervalEndpointOrdering,
+                      PartitionBoundOrdering(pt).intervalEndpointOrdering,
                     ),
                     pt,
                     true,
                   )
                 case Some(NativeReaderOptions(preIntervals, intervalPointType, _)) =>
-                  val iord = PartitionBoundOrdering(ctx, intervalPointType).intervalEndpointOrdering
+                  val iord = PartitionBoundOrdering(intervalPointType).intervalEndpointOrdering
                   NativeReaderOptions(
                     Interval.intersection(
                       Interval.union(preIntervals, iord),
@@ -2121,7 +2124,7 @@ object Simplify {
                   NativeReaderOptions(
                     Interval.union(
                       intervals,
-                      PartitionBoundOrdering(ctx, pt).intervalEndpointOrdering,
+                      PartitionBoundOrdering(pt).intervalEndpointOrdering,
                     ),
                     pt,
                     true,
@@ -2131,7 +2134,7 @@ object Simplify {
                       intervalPointType,
                       _,
                     )) =>
-                  val iord = PartitionBoundOrdering(ctx, intervalPointType).intervalEndpointOrdering
+                  val iord = PartitionBoundOrdering(intervalPointType).intervalEndpointOrdering
                   NativeReaderOptions(
                     Interval.intersection(
                       Interval.union(preIntervals, iord),

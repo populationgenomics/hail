@@ -7,7 +7,7 @@ import re
 import signal
 import traceback
 import warnings
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from contextlib import AsyncExitStack
 from functools import wraps
 from typing import Any, Awaitable, Callable, Dict, NoReturn, Optional, Set, Tuple
@@ -73,6 +73,7 @@ from ..batch_configuration import (
     MACHINE_NAME_PREFIX,
     REFRESH_INTERVAL_IN_SECONDS,
 )
+from ..billing_reporting import query_billing_projects_with_cost
 from ..cloud.driver import get_cloud_driver
 from ..cloud.resource_utils import local_ssd_size, possible_cores_from_worker_type, unreserved_worker_data_disk_size_gib
 from ..exceptions import BatchUserError
@@ -83,13 +84,12 @@ from ..utils import (
     add_metadata_to_request,
     authorization_token,
     json_to_value,
-    query_billing_projects_with_cost,
 )
 from .canceller import Canceller
 from .driver import CloudDriver
 from .instance import Instance
 from .instance_collection import InstanceCollectionManager, JobPrivateInstanceManager, Pool
-from .job import mark_job_complete, mark_job_started
+from .job import LazyHailCredentials, mark_job_complete, mark_job_started
 
 uvloopx.install()
 
@@ -107,7 +107,7 @@ auth = get_authenticator()
 
 warnings.filterwarnings(
     'ignore',
-    ".*Warning: Field or reference 'batch.billing_projects.name' of SELECT #. was resolved in SELECT #.",
+    ".*Warning: Field or reference 'batch\\..*' of SELECT #. was resolved in SELECT #.",
     module='aiomysql.*',
 )
 
@@ -340,6 +340,8 @@ def _inst_coll_summary(ic) -> dict:
         'max_instances': ic.max_instances,
         'schedulable_free_cores_mcpu': stats.active_schedulable_free_cores_mcpu,
         'schedulable_cores_mcpu': stats.cores_mcpu_by_state['active'],
+        'instances_by_machine_type': dict(Counter(i.machine_type for i in ic.name_instance.values())),
+        'instances_by_location': dict(Counter(i.location for i in ic.name_instance.values())),
     }
 
 
@@ -350,6 +352,7 @@ def _instance_to_dict(instance: 'Instance') -> dict:
         'location': instance.location,
         'version': instance.version,
         'state': instance.state,
+        'machine_type': instance.machine_type,
         'free_cores_mcpu': instance.free_cores_mcpu,
         'cores_mcpu': instance.cores_mcpu,
         'failed_request_count': instance.failed_request_count,
@@ -958,9 +961,18 @@ HAVING n_ready_jobs + n_running_jobs > 0;
 
 @routes.get('/')
 @routes.get('')
-@web_security_headers
+@web_security_headers_inline_styles
 @auth.authenticated_users_with_permission(SystemPermission.READ_DEPLOYED_SYSTEM_STATE)
 async def get_index(request, userdata):
+    if request.cookies.get('hail_react_ui') == '1':
+        return await render_template(
+            'batch-driver',
+            request,
+            userdata,
+            'index_react.html',
+            {'use_tailwind': True},
+        )
+
     app = request.app
     db: Database = app['db']
     inst_coll_manager: InstanceCollectionManager = app['driver'].inst_coll_manager
@@ -1081,13 +1093,6 @@ def validate_int(session, name, value, predicate, description):
         set_message(session, f'{name} invalid: {value}.  Must be an integer.', 'error')
         raise ConfigError() from e
     return validate(session, name, i, predicate, description)
-
-
-@routes.get('/helloreact')
-@web_security_headers_inline_styles
-@auth.authenticated_users_with_permission(SystemPermission.READ_DEPLOYED_SYSTEM_STATE)
-async def hello_react(request: web.Request, userdata) -> web.Response:
-    return await render_template('batch-driver', request, userdata, 'hello_react.html', {'use_tailwind': True})
 
 
 @routes.post('/configure-feature-flags')
@@ -2168,6 +2173,8 @@ class BatchDriverAccessLogger(AccessLogger):
 
 
 async def on_startup(app):
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, dump_all_stacktraces)
+
     exit_stack = AsyncExitStack()
     app['exit_stack'] = exit_stack
 
@@ -2218,6 +2225,9 @@ SELECT instance_id, frozen FROM globals;
     app[CommonAiohttpAppKeys.CLIENT_SESSION] = httpx.client_session()
     exit_stack.push_async_callback(app[CommonAiohttpAppKeys.CLIENT_SESSION].close)
 
+    app['hail_credentials'] = LazyHailCredentials()
+    exit_stack.push_async_callback(app['hail_credentials'].close)
+
     app['driver'] = await get_cloud_driver(app, db, MACHINE_NAME_PREFIX, DEFAULT_NAMESPACE, inst_coll_configs)
     exit_stack.push_async_callback(app['driver'].shutdown)
 
@@ -2262,14 +2272,13 @@ def run():
     setup_common_static_routes(routes)
     routes.static('/batch_driver/static/js', f'{DRIVER_ROOT}/static/js')
     os.makedirs(f'{DRIVER_ROOT}/static/compiled-js', exist_ok=True)
+    routes.static('/batch-driver/static/compiled-js', f'{DRIVER_ROOT}/static/compiled-js')
     routes.static('/batch/static/compiled-js', f'{DRIVER_ROOT}/static/compiled-js')
     app.add_routes(routes)
     app.router.add_get("/metrics", server_stats)
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
-
-    asyncio.get_event_loop().add_signal_handler(signal.SIGUSR1, dump_all_stacktraces)
 
     web.run_app(
         deploy_config.prefix_application(app, 'batch-driver', client_max_size=HTTP_CLIENT_MAX_SIZE),

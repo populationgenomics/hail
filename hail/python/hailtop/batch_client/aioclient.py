@@ -17,7 +17,7 @@ from hailtop.aiocloud.common import Session
 from hailtop.aiocloud.common.credentials import CloudCredentials
 from hailtop.auth import hail_credentials
 from hailtop.config import DeployConfig, get_deploy_config
-from hailtop.utils import async_to_blocking, bounded_gather, sleep_before_try
+from hailtop.utils import bounded_gather, sleep_before_try
 from hailtop.utils.rich_progress_bar import BatchProgressBar, BatchProgressBarTask
 
 from .globals import ROOT_JOB_GROUP_ID, complete_states, tasks
@@ -473,22 +473,34 @@ class JobGroup:
     def create_job(self, image: str, command: List[str], **kwargs) -> Job:
         return self._batch._create_job(self, {'command': command, 'image': image, 'type': 'docker'}, **kwargs)
 
-    def create_jvm_job(self, jar_spec: Dict[str, str], argv: List[str], *, profile: bool = False, **kwargs):
-        return self._batch._create_job(
-            self, {'type': 'jvm', 'jar_spec': jar_spec, 'command': argv, 'profile': profile}, **kwargs
-        )
+    def create_jvm_job(
+        self,
+        jar_spec: dict[str, str],
+        argv: list[str],
+        *,
+        spark_version: str,
+        profile: bool = False,
+        **kwargs,
+    ):
+        assert spark_version is not None, 'missing spark_version'
+        process: dict[str, Any] = {
+            'type': 'jvm',
+            'jar_spec': jar_spec,
+            'command': argv,
+            'profile': profile,
+            'spark_version': spark_version,
+        }
+        return self._batch._create_job(self, process, **kwargs)
 
     def create_job_group(
         self,
         *,
         attributes: Optional[Dict[str, str]] = None,
-        callback: Optional[str] = None,
         cancel_after_n_failures: Optional[int] = None,
     ) -> 'JobGroup':
         return self._batch._create_job_group(
             self,
             attributes=attributes,
-            callback=callback,
             cancel_after_n_failures=cancel_after_n_failures,
         )
 
@@ -560,8 +572,8 @@ class JobGroup:
         return {'status': jg_status, 'job_groups': job_groups, 'jobs': jobs}
 
     def __str__(self):
-        debug_info = async_to_blocking(self.debug_info())
-        return str(orjson.dumps(debug_info).decode('utf-8'))
+        # No I/O here: this may be called from async code, where blocking on the Hail event loop would deadlock.
+        return f'JobGroup(batch_id={self._batch._id}, job_group_id={self._job_group_id})'
 
 
 class BatchSubmissionInfo:
@@ -612,7 +624,6 @@ class Batch:
         id: Optional[int],
         *,
         attributes: Optional[Dict[str, str]] = None,
-        callback: Optional[str] = None,
         token: Optional[str] = None,
         cancel_after_n_failures: Optional[int] = None,
         last_known_status: Optional[Dict[str, Any]] = None,
@@ -620,7 +631,6 @@ class Batch:
         self._client = client
         self._id = id
         self.attributes: Dict[str, str] = attributes or {}
-        self._callback = callback
 
         if token is None:
             token = secrets.token_urlsafe(32)
@@ -785,25 +795,37 @@ class Batch:
     def create_job(self, image: str, command: List[str], **kwargs) -> Job:
         return self._create_job(self._root_job_group, {'command': command, 'image': image, 'type': 'docker'}, **kwargs)
 
-    def create_jvm_job(self, jar_spec: Dict[str, str], argv: List[str], *, profile: bool = False, **kwargs):
+    def create_jvm_job(
+        self,
+        jar_spec: dict[str, str],
+        argv: List[str],
+        *,
+        spark_version: str,
+        profile: bool = False,
+        **kwargs,
+    ):
         if 'always_copy_output' in kwargs:
             raise ValueError("the 'always_copy_output' option is not allowed for JVM jobs")
         job_group = kwargs.pop('job_group', self._root_job_group)
-        return self._create_job(
-            job_group, {'type': 'jvm', 'jar_spec': jar_spec, 'command': argv, 'profile': profile}, **kwargs
-        )
+        assert spark_version is not None, 'missing spark_version'
+        process: dict[str, Any] = {
+            'type': 'jvm',
+            'jar_spec': jar_spec,
+            'command': argv,
+            'profile': profile,
+            'spark_version': spark_version,
+        }
+        return self._create_job(job_group, process, **kwargs)
 
     def create_job_group(
         self,
         *,
         attributes: Optional[Dict[str, str]] = None,
-        callback: Optional[str] = None,
         cancel_after_n_failures: Optional[int] = None,
     ) -> JobGroup:
         return self._create_job_group(
             self._root_job_group,
             attributes=attributes,
-            callback=callback,
             cancel_after_n_failures=cancel_after_n_failures,
         )
 
@@ -934,15 +956,12 @@ class Batch:
         parent_job_group: JobGroup,
         *,
         attributes: Optional[Dict[str, str]] = None,
-        callback: Optional[str] = None,
         cancel_after_n_failures: Optional[int] = None,
     ) -> JobGroup:
         self._in_update_job_group_id += 1
         spec: Dict[str, Any] = {'job_group_id': self._in_update_job_group_id}
         if attributes is not None:
             spec['attributes'] = attributes
-        if callback is not None:
-            spec['callback'] = callback
         if cancel_after_n_failures is not None:
             spec['cancel_after_n_failures'] = cancel_after_n_failures
 
@@ -1120,8 +1139,6 @@ class Batch:
         }
         if self.attributes:
             batch_spec['attributes'] = self.attributes
-        if self._callback:
-            batch_spec['callback'] = self._callback
         if self._cancel_after_n_failures is not None:
             batch_spec['cancel_after_n_failures'] = self._cancel_after_n_failures
         return batch_spec
@@ -1407,12 +1424,11 @@ class BatchClient:
         assert attributes is None or isinstance(attributes, dict), attributes
         return Batch(self, id=b['id'], attributes=attributes, token=b['token'], last_known_status=b)
 
-    def create_batch(self, attributes=None, callback=None, token=None, cancel_after_n_failures=None) -> Batch:
+    def create_batch(self, attributes=None, *, token=None, cancel_after_n_failures=None) -> Batch:
         return Batch(
             self,
             id=None,
             attributes=attributes,
-            callback=callback,
             token=token,
             cancel_after_n_failures=cancel_after_n_failures,
         )

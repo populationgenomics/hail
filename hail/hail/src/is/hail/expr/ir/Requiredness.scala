@@ -2,7 +2,6 @@ package is.hail.expr.ir
 
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.ir.defs._
 import is.hail.expr.ir.functions.GetElement
@@ -13,7 +12,7 @@ import is.hail.types.physical.stypes.{EmitType, PTypeReferenceSingleCodeType, St
 import is.hail.types.virtual._
 import is.hail.utils._
 
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 
 object Requiredness {
@@ -173,8 +172,6 @@ class Requiredness(val usesAndDefs: UsesAndDefs, ctx: ExecuteContext) {
     }
     node match {
       case Block(bindings, _) => bindings.foreach(b => addBinding(b.name, b.value))
-      case RelationalLet(name, value, _) => addBinding(name, value)
-      case RelationalLetTable(name, value, _) => addBinding(name, value)
       case TailLoop(loopName, params, _, body) =>
         addBinding(loopName, body)
         val argDefs = ArraySeq.fill(params.length)(ArraySeq.newBuilder[IR])
@@ -202,8 +199,8 @@ class Requiredness(val usesAndDefs: UsesAndDefs, ctx: ExecuteContext) {
             tcoerce[TypeWithRequiredness](tcoerce[RIterable](lookup(a)).elementType.children.head)
           val req = RTuple.fromNamesAndTypes(FastSeq("0" -> eltReq))
           req.union(true)
-          refMap(left).foreach(u => defs.bind(u, ArraySeq(req)))
-          refMap(right).foreach(u => defs.bind(u, ArraySeq(req)))
+          refMap.get(left).foreach(_.foreach(u => defs.bind(u, ArraySeq(req))))
+          refMap.get(right).foreach(_.foreach(u => defs.bind(u, ArraySeq(req))))
         }
       case StreamMap(a, name, _) =>
         addElementBinding(name, a)
@@ -302,9 +299,10 @@ class Requiredness(val usesAndDefs: UsesAndDefs, ctx: ExecuteContext) {
         addElementBinding(r, right, makeOptional = (joinType == "outer" || joinType == "left"))
       case StreamLeftIntervalJoin(left, right, _, _, lname, rname, _) =>
         addElementBinding(lname, left)
-        val uses = refMap(rname)
-        uses.foreach(u => defs.bind(u, ArraySeq(lookup(right))))
-        dependents.getOrElseUpdate(right, mutable.Set[RefEquality[BaseIR]]()) ++= uses
+        refMap.get(rname).foreach { uses =>
+          uses.foreach(u => defs.bind(u, ArraySeq(lookup(right))))
+          dependents.getOrElseUpdate(right, mutable.Set[RefEquality[BaseIR]]()) ++= uses
+        }
       case StreamAgg(a, name, _) =>
         addElementBinding(name, a)
       case StreamAggScan(a, name, _) =>
@@ -400,7 +398,6 @@ class Requiredness(val usesAndDefs: UsesAndDefs, ctx: ExecuteContext) {
       case TableOrderBy(child, _) => requiredness.unionFrom(lookup(child))
       case TableRename(child, _, _) => requiredness.unionFrom(lookup(child))
       case TableFilterIntervals(child, _, _) => requiredness.unionFrom(lookup(child))
-      case RelationalLetTable(_, _, body) => requiredness.unionFrom(lookup(body))
       case TableGen(_, globals, _, _, body, _, _) =>
         requiredness.unionGlobals(lookupAs[RStruct](globals))
         requiredness.unionRows(lookupAs[RIterable](body).elementType.asInstanceOf[RStruct])
@@ -582,8 +579,6 @@ class Requiredness(val usesAndDefs: UsesAndDefs, ctx: ExecuteContext) {
         requiredness.unionFrom(lookup(default))
         requiredness.unionFrom(cases.map(lookup))
       case Block(_, body) =>
-        requiredness.unionFrom(lookup(body))
-      case RelationalLet(_, _, body) =>
         requiredness.unionFrom(lookup(body))
       case TailLoop(_, _, _, body) =>
         requiredness.unionFrom(lookup(body))

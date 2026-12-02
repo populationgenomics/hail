@@ -3,14 +3,16 @@ package is.hail.expr.ir.analyses
 import is.hail.{ParameterizedTest, PrettyVersion}
 import is.hail.TestUtils._
 import is.hail.backend.ExecuteContext
+import is.hail.backend.local.LocalBroadcastValue
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.expr.ir._
 import is.hail.expr.ir.defs._
 import is.hail.io.fs.{FakeURL, FileListEntry}
 import is.hail.linalg.BlockMatrixMetadata
 import is.hail.rvd.AbstractRVDSpec
 import is.hail.types.virtual._
+
+import scala.collection.immutable.ArraySeq
 
 import java.io.FileNotFoundException
 import java.lang
@@ -38,15 +40,12 @@ class SemanticHashSuite {
       (NA(TInt32), NA(TFloat64), false, "Refl"),
     )
 
-  def mkRelationalLet(bindings: IndexedSeq[(Name, IR)], body: IR): IR =
-    bindings.foldRight(body) { case ((name, value), body) =>
-      RelationalLet(name, value, body)
-    }
-
   def isLetSemanticallyEquivalent = {
     val x = freshName()
     val y = freshName()
-    ArraySeq((Let(_, _), Ref), (mkRelationalLet _, RelationalRef)).flatMap { case (let, ref) =>
+    val let = Let(_: IndexedSeq[(Name, IR)], _: IR)
+    val ref = Ref(_: Name, _: Type)
+    locally {
       ArraySeq[(BaseIR, BaseIR, Boolean, String)](
         (
           let(FastSeq(x -> I32(0)), ref(x, TInt32)),
@@ -299,8 +298,9 @@ class SemanticHashSuite {
     isEqual: Boolean,
     comment: String,
   )(implicit ctx: ExecuteContext
-  ): Unit =
-    ctx.local(fs = new FakeFS) { implicit ctx =>
+  ): Unit = {
+    val fs = new FakeFS
+    ctx.local(fs = fs, fsBc = new LocalBroadcastValue(fs)) { implicit ctx =>
       val actual = SemanticHash(ctx, normalize(a)) == SemanticHash(ctx, normalize(b))
       assertEq(
         actual,
@@ -308,6 +308,7 @@ class SemanticHashSuite {
         s"expected semhash($a) ${if (isEqual) "==" else "!="} semhash($b), $comment",
       )
     }
+  }
 
   @Test
   def testFileNotFoundExceptions(implicit ctx: ExecuteContext): Unit = {
@@ -319,7 +320,7 @@ class SemanticHashSuite {
 
     val ir = importMatrix("gs://fake-bucket/fake-matrix")
 
-    ctx.local(fs = fs) { ctx =>
+    ctx.local(fs = fs, fsBc = new LocalBroadcastValue(fs)) { ctx =>
       assertEq(
         SemanticHash(ctx, ir),
         None,
