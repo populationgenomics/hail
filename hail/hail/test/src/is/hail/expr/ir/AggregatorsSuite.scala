@@ -6,15 +6,16 @@ import is.hail.TestUtils._
 import is.hail.annotations.RowSeq
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.expr.ir.defs.{
-  AggFilter, AggGroupBy, ApplyAggOp, ApplyBinaryPrimOp, ArrayRef, GetField, I32, InsertFields,
-  MakeStruct, MakeTuple, Ref, Str, StreamAgg, StreamAggScan, StreamRange, TableAggregate, ToArray,
-  ToStream,
+  AggFilter, AggGroupBy, ApplyAggOp, ApplyBinaryPrimOp, ApplyScanOp, ArrayRef, GetField, I32,
+  InsertFields, MakeStruct, MakeTuple, Ref, Str, StreamAgg, StreamAggScan, StreamRange,
+  TableAggregate, ToArray, ToStream,
 }
-import is.hail.expr.ir.lowering.{DArrayLowering, LowerTableIR, LoweringAnalyses}
+import is.hail.expr.ir.lowering.{DArrayLowering, LowerTableIR, LoweringContext}
 import is.hail.types.virtual._
 import is.hail.variant.Call2
+
+import scala.collection.immutable.ArraySeq
 
 import org.apache.spark.sql.Row
 import org.junit.jupiter.api.Test
@@ -297,6 +298,21 @@ class AggregatorsSuite {
       expected,
     )
   }
+
+  // An agg binding that reads the index but not the element must stay inside Extract's
+  // per-element loop. Each element sums its own index over the two rows.
+  @Test
+  def arrayAggBindingReadsIndex(implicit ctx: ExecuteContext): Unit =
+    assertEvalsTo(
+      aggArrayPerElement(Ref(Name("foo"), TArray(TInt64))) { (_, idx) =>
+        aggBindIR(idx.toL)(i => ApplyAggOp(FastSeq(), FastSeq(i), Sum()))
+      },
+      (
+        FastSeq(RowSeq(FastSeq(1L, 2L)), RowSeq(FastSeq(10L, 20L))),
+        TStruct("foo" -> TArray(TInt64)),
+      ),
+      FastSeq(0L, 2L),
+    )
 
   @Test
   def arraySumFloat64OnEmpty(implicit ctx: ExecuteContext): Unit =
@@ -1322,7 +1338,7 @@ class AggregatorsSuite {
     def getAgg(n: Int, m: Int, knownLength: Option[IR]): IR =
       TableRange(n, 3)
         .mapRows((_, row) => row.insert("aRange" -> rangeIR(m).toArray))
-        .mapGlobals(_.insert("m" -> I32(m)))
+        .mapGlobals((g, _) => g.insert("m" -> I32(m)))
         .filter((_, _) => false)
         .aggregate { (_, row) =>
           row.get("aRange").aggElements(knownLength)((elt, _) => ApplyAggOp(Sum())(elt.toL))
@@ -1376,8 +1392,8 @@ class AggregatorsSuite {
       }(_ + _),
     )
 
-    val analyses = LoweringAnalyses.apply(myTableIR, ctx)
-    val myLoweredTableIR = LowerTableIR(myTableIR, DArrayLowering.All, ctx, analyses)
+    val myLoweredTableIR =
+      LowerTableIR(myTableIR, DArrayLowering.All, LoweringContext(ctx, myTableIR))
 
     assertEvalsTo(myLoweredTableIR, 4950)
   }
@@ -1393,6 +1409,26 @@ class AggregatorsSuite {
       )
     )
     assertEvalsTo(myIR, IndexedSeq(0, 0, 1, 3, 6, 10, 15, 21, 28, 36))
+  }
+
+  @Test def testStreamAggStreamReadsParentAgg(implicit ctx: ExecuteContext): Unit = {
+    val ir =
+      rangeIR(4).streamAgg { x =>
+        ApplyAggOp(Collect())(x)
+          .stream
+          .streamAgg(y => ApplyAggOp(Sum())(y.toL))
+      }
+
+    assertEvalsTo(ir, 6L)
+  }
+
+  @Test def testStreamAggScanStreamReadsParentScan(implicit ctx: ExecuteContext): Unit = {
+    val ir =
+      rangeIR(3)
+        .streamAggScan(x => ApplyScanOp(Collect())(x).stream.streamAggScan(y => y).toArray)
+        .toArray
+
+    assertEvalsTo(ir, IndexedSeq(IndexedSeq(), IndexedSeq(0), IndexedSeq(0, 1)))
   }
 
   // fails because there is no "lowest binding referenced in an init op"

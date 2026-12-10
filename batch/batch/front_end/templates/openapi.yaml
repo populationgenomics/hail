@@ -414,6 +414,22 @@ paths:
           required: true
           schema:
             type: number
+        - name: q
+          in: query
+          description: >
+            Query string in v1 format, e.g. "state = Failed" or "user:alice". A bare word
+            matching a known state search term (e.g. "bad", "running", "done") filters jobs to
+            that group of states.
+          required: false
+          schema:
+            type: string
+            example: "bad"
+        - name: last_job_id
+          in: query
+          description: "Job ID to resume pagination after."
+          required: false
+          schema:
+            type: integer
       responses:
         '200':
           description: "Successfully retrieved the jobs in the batch."
@@ -489,6 +505,28 @@ paths:
           required: true
           schema:
             type: number
+        - name: q
+          in: query
+          description: >
+            Query string in v1 format, e.g. "state = Failed" or "user:alice". A bare word
+            matching a known state search term (e.g. "bad", "running", "done") filters jobs to
+            that group of states.
+          required: false
+          schema:
+            type: string
+            example: "bad"
+        - name: last_job_id
+          in: query
+          description: "Job ID to resume pagination after."
+          required: false
+          schema:
+            type: integer
+        - name: recursive
+          in: query
+          description: "Include jobs from nested job groups, not just this one."
+          required: false
+          schema:
+            type: boolean
       responses:
         '200':
           description: "Successfully retrieved the jobs in the job group."
@@ -577,6 +615,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobAttemptsResponse'
+  '/api/v1alpha/batches/{batch_id}/jobs/{job_id}/preemption_costs':
+    get:
+      summary: "Get a job's preemption costs"
+      description: "Get what a finished job's retried attempts cost, and what its outcome attempt would have cost on non-preemptible resources."
+      operationId: getJobPreemptionCostsv1alpha
+      tags:
+        - Batches API v1Alpha
+      parameters:
+        - name: batch_id
+          in: path
+          description: "The ID of the batch."
+          required: true
+          schema:
+            type: number
+        - name: job_id
+          in: path
+          description: "The ID of the job."
+          required: true
+          schema:
+            type: number
+      responses:
+        '200':
+          description: "Successfully retrieved the job's preemption costs."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobPreemptionCostsResponse'
   '/api/v1alpha/batches/{batch_id}/jobs/{job_id}/log':
     get:
       summary: "Get job log"
@@ -781,6 +846,21 @@ paths:
           required: true
           schema:
             type: number
+        - name: q
+          in: query
+          description: >
+            Query string in v2 format, e.g. "state = Failed" or "state = bad" ("bad" is a state
+            search term covering both Failed and Error).
+          required: false
+          schema:
+            type: string
+            example: "state = bad"
+        - name: last_job_id
+          in: query
+          description: "Job ID to resume pagination after."
+          required: false
+          schema:
+            type: integer
       responses:
         '200':
           description: "Successfully retrieved the jobs in the batch."
@@ -788,6 +868,135 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobV2ListResponse'
+  '/api/v2alpha/batches/{batch_id}/job-list':
+    get:
+      summary: "List a batch's jobs with chosen fields"
+      description: >
+        One row per job in the batch, or in the given job groups: job_id, job_group_id, name and
+        state always, plus the fields named in `include`, optionally narrowed by a structured
+        `filter`. Every request is bounded: it scans a window of at most `max_scan_size` job ids
+        (50,000) and gets at most 10 s of database time (a 503 with Retry-After past that).
+
+
+        Results are always in ascending job id order. A page can be short, or even empty, and
+        still have a link onward when the window ran out (`page_end_reason` says why the page
+        ended): keep following `next_page`/`previous_page` (swap their two values into your
+        original query) until the link in your direction is null. Every response key is always present; a field that
+        wasn't requested is null, and the top-level `include` echoes what was.
+
+
+        Job ids can have gaps, and committed jobs can have ids above the batch's n_jobs (pending
+        or abandoned updates reserve ids), so size scans from `pagination.scan_range`, never from
+        n_jobs.
+
+
+        Limits: at most 10 job_group_ids; filters of at most 10 leaves, 2 levels of and/or, 100
+        values per `in`, and 2,048 bytes of JSON (UTF-8); with include=parent_ids, a page ends
+        early once its jobs have 10,000 parent edges between them. Up to 4 requests per server
+        run at once; others wait up to 2 s, then get a 503 with Retry-After. A UI-owned alpha
+        endpoint; v1/v2 /jobs are unchanged.
+      operationId: getJobListv2alpha
+      tags:
+        - Batches API v2Alpha
+      parameters:
+        - name: batch_id
+          in: path
+          description: "The ID of the batch."
+          required: true
+          schema:
+            type: number
+        - name: job_group_ids
+          in: query
+          description: >
+            Comma-separated job group ids (at most 10). Jobs in any of them, each returned once.
+            Each group must exist and be committed, or the response is 404. Defaults to 0, the
+            root.
+          required: false
+          schema:
+            type: string
+            example: "0"
+        - name: recursive
+          in: query
+          description: "Also include jobs in groups nested below the given groups. Defaults to false."
+          required: false
+          schema:
+            type: boolean
+        - name: filter
+          in: query
+          description: >
+            A URL-encoded JSON filter: a leaf {"field", "op", "value"} (plus "key" for
+            attribute; attribute exists takes only "field", "op" and "key"), or
+            {"and": [...]} / {"or": [...]} of filters. null values never match,
+            for any operator. Times are epoch milliseconds or ISO-8601 strings with Z or an
+            offset; durations are milliseconds; cost is US dollars. Fields and operators:
+            job_id (=, in, <, <=, >, >=; top-level and leaves also narrow scan_range);
+            state (=, !=, in); name (=, !=, contains, not_contains);
+            attribute with key (=, !=, contains, not_contains, exists);
+            text, any attribute key or value or attempt instance name (contains, =);
+            instance, any attempt's (=, contains); instance_collection (=);
+            exit_code (=, !=, in; 400 for very old batches);
+            cost, start_time, end_time, duration, latest_attempt_duration (<, <=, >, >=), each
+            meaning the same as the response field of that name (duration: end_time − start_time).
+          required: false
+          schema:
+            type: string
+            example: '{"and":[{"field":"state","op":"in","value":["Failed","Error"]}]}'
+        - name: scan_direction
+          in: query
+          description: "forward (higher job ids) or backward. Defaults to forward."
+          required: false
+          schema:
+            type: string
+            enum: [forward, backward]
+        - name: scan_start_job_id
+          in: query
+          description: >
+            Where the scan starts, inclusive; normally copied from a next_page/previous_page
+            link. Defaults to scan_range.min going forward and scan_range.max going backward.
+          required: false
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          description: >
+            The most jobs to return, 0 to 1000; defaults to 50. 0 means no scan: only
+            scan_range and total_jobs are filled.
+          required: false
+          schema:
+            type: integer
+        - name: max_scan_size
+          in: query
+          description: >
+            How many job ids the window covers, from scan_start_job_id in the scan direction,
+            then intersected with scan_range. 1 to 50,000; defaults to 50,000.
+          required: false
+          schema:
+            type: integer
+        - name: include
+          in: query
+          description: >
+            Comma-separated extra fields: start_time, end_time, latest_attempt_duration,
+            exit_code, attempts, attempts.cost_per_hour (implies attempts), parent_ids, cost,
+            total_jobs.
+          required: false
+          schema:
+            type: string
+            example: "start_time,end_time,cost"
+      responses:
+        '200':
+          description: "Successfully retrieved a page of jobs."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobListPage'
+        '400':
+          description: "A bad parameter or filter; the reason names the problem."
+        '404':
+          description: "The batch, or one of the job groups, doesn't exist or isn't committed."
+        '503':
+          description: >
+            The database was busy, slow or unreachable, or too many requests were waiting. Retry
+            after Retry-After seconds; if a filtered request keeps timing out, narrow the filter.
   '/api/v2alpha/batches/{batch_id}/job-groups/{job_group_id}/jobs':
     get:
       summary: "List jobs in a job group"
@@ -808,6 +1017,27 @@ paths:
           required: true
           schema:
             type: number
+        - name: q
+          in: query
+          description: >
+            Query string in v2 format, e.g. "state = Failed" or "state = bad" ("bad" is a state
+            search term covering both Failed and Error).
+          required: false
+          schema:
+            type: string
+            example: "state = bad"
+        - name: last_job_id
+          in: query
+          description: "Job ID to resume pagination after."
+          required: false
+          schema:
+            type: integer
+        - name: recursive
+          in: query
+          description: "Include jobs from nested job groups, not just this one."
+          required: false
+          schema:
+            type: boolean
       responses:
         '200':
           description: "Successfully retrieved the jobs in the job group."
@@ -820,7 +1050,9 @@ paths:
       summary: "Get billing records"
       description: >
         Return per-(billing_project, user) cost records for a date range.
-        Non-developers see only their own records; developers see all.
+        Global billing managers see all records. Quote managers see all
+        records for billing projects under quotes they manage, plus their own rows elsewhere.
+        Other users see only their own records.
         Costs are plain floats in USD. Omitting `end` includes currently-running batches;
         supplying `end` excludes them.
       operationId: getBilling
@@ -857,8 +1089,9 @@ paths:
       summary: "Get billing breakdown"
       description: >
         Return per-(billing_project, user, resource) cost records for a date range.
-        Billing managers (READ_ALL_BILLING_PROJECTS) see all records; other users see only
-        rows where the user matches their own username. Costs are plain floats in USD.
+        Global billing managers see all records. Quote managers see all
+        records for billing projects under quotes they manage, plus their own rows elsewhere.
+        Other users see only rows where the user matches their own username. Costs are plain floats in USD.
         Rows with zero cost are excluded. The `resource` field uses internal resource names
         such as `"service-fee"`, `"compute/n1-standard/preemptible/us-central1"`, etc.
       operationId: getBillingBreakdown
@@ -937,10 +1170,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BillingProjectResponse'
-  '/api/v1alpha/billing_projects/{billing_project}/create':
-    post:
-      summary: Create billing project
-      description: Create a new billing project
+    patch:
+      summary: Edit a billing project
+      description: >
+        Update a billing project's limit and/or description. Requires EDIT_BP_METADATA billing permission,
+        plus EDIT_BP_LIMIT to change the limit. The limit can only be changed while the billing project is open;
+        the description can be edited on open or closed billing projects.
       tags: [Billing]
       parameters:
         - name: billing_project
@@ -949,6 +1184,97 @@ paths:
           schema:
             type: string
           description: Billing project identifier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                limit:
+                  type: number
+                  nullable: true
+                  description: >
+                    New spending limit in USD. Null (unlimited) is only allowed under the INTERNAL quote,
+                    and only for global billing managers.
+                description:
+                  type: string
+                  nullable: true
+                  maxLength: 1000
+                comment:
+                  type: string
+                  nullable: true
+                  maxLength: 1000
+                  description: Optional audit comment
+      responses:
+        '200':
+          description: Billing project updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  billing_project:
+                    type: string
+        '400':
+          description: >
+            Bad request (unknown field, invalid limit, limit would exceed the quote's authorized_amount, unlimited
+            limit outside the INTERNAL quote, text too long, etc.)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions, or a limit change on a closed billing project
+        '404':
+          description: Billing project not found
+  '/api/v1alpha/billing_projects/{billing_project}/create':
+    post:
+      summary: Create billing project
+      description: >
+        Create a new billing project under a quote. Requires CREATE_BP billing permission on the quote.
+        If the billing project already exists, nothing is changed and 200 is returned.
+        quote_name is required, except for legacy callers with the create_billing_projects system
+        permission (global billing managers and trial project creation), whose billing projects are
+        created under the INTERNAL quote when quote_name is omitted.
+      tags: [Billing]
+      parameters:
+        - name: billing_project
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Billing project identifier
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                quote_name:
+                  type: string
+                  description: Name of the quote to create the billing project under
+                limit:
+                  type: number
+                  nullable: true
+                  description: >
+                    Spending limit in USD. Null (unlimited) is only allowed under the INTERNAL quote,
+                    and only for global billing managers.
+                description:
+                  type: string
+                  nullable: true
+                initial_users:
+                  type: array
+                  items:
+                    type: string
+                  description: >
+                    Users to add as members at creation. Each must be an existing user, and names must be
+                    unique. Requires ADD_BP_MEMBER billing permission (currently global billing managers only).
+                comment:
+                  type: string
+                  nullable: true
+                  description: Optional audit comment
       responses:
         '200':
           description: Billing project created successfully
@@ -957,12 +1283,19 @@ paths:
               schema:
                 type: string
                 description: Created billing project identifier
+        '400':
+          description: >
+            Bad request (unknown field, missing quote_name, invalid limit, duplicate initial_users, closed quote,
+            limit would exceed the quote's authorized_amount, unlimited limit outside the INTERNAL quote, etc.)
         '401':
           description: Unauthorized
         '403':
-          description: Forbidden - requires developer privileges
-        '409':
-          description: Billing project already exists
+          description: >
+            Forbidden - insufficient billing permissions (including ADD_BP_MEMBER when initial_users is given),
+            an initial user does not exist, or the quote does not exist and the caller is not a global billing
+            manager
+        '404':
+          description: Quote not found (global billing managers only)
   '/api/v1alpha/billing_projects/{billing_project}/users/{user}/add':
     post:
       summary: "Add a user to a billing project"
@@ -983,17 +1316,41 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
       responses:
         '200':
           description: "Successfully added the user to the billing project."
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                properties:
+                  billing_project:
+                    type: string
+                  user:
+                    type: string
+        '400':
+          description: >
+            Bad request (invalid JSON, unknown field, or comment not a string or over 1000 characters)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions, the user does not exist, or the billing project is closed
+        '404':
+          description: >
+            Billing project not found (global billing managers only; other callers get 403 for a billing project
+            that does not exist)
   '/api/v1alpha/billing_projects/{billing_project}/users/{user}/remove':
     post:
       summary: "Remove a user from a billing project"
-      description: "Remove a user from a billing project."
+      description: >
+        Remove a user from a billing project. Any member can remove themselves (leave the billing project);
+        removing another user requires MANAGE_BP_MEMBERS (global billing managers). The billing project must be open.
       operationId: removeUserFromBillingProject
       tags:
         - Billing Projects
@@ -1010,13 +1367,38 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
       responses:
         '200':
           description: "Successfully removed the user from the billing project."
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: object
+                properties:
+                  billing_project:
+                    type: string
+                  user:
+                    type: string
+        '400':
+          description: >
+            Bad request (invalid JSON, unknown field, comment not a string or over 1000 characters,
+            or the billing project is closed or deleted)
+        '401':
+          description: Unauthorized
+        '403':
+          description: >
+            Forbidden - insufficient billing permissions (removing a user other than yourself requires managing the
+            billing project's members)
+        '404':
+          description: >
+            Billing project not found (global billing managers only; other callers get 403 for a billing project
+            that does not exist)
   '/api/v1alpha/billing_projects/{billing_project}/close':
     post:
       summary: "Close billing project"
@@ -1031,13 +1413,32 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
       responses:
         '200':
           description: "Successfully closed the billing project."
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: string
+                description: The billing project name
+        '400':
+          description: >
+            Bad request (invalid JSON, unknown field, comment not a string or over 1000 characters,
+            or the billing project has running batches)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: >
+            Billing project not found (global billing managers only; other callers get 403 for a billing project
+            that does not exist)
   '/api/v1alpha/billing_projects/{billing_project}/reopen':
     post:
       summary: "Reopen billing project"
@@ -1052,13 +1453,32 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
       responses:
         '200':
           description: "Successfully reopened the billing project."
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuccessResponse'
+                type: string
+                description: The billing project name
+        '400':
+          description: >
+            Bad request (invalid JSON, unknown field, comment not a string or over 1000 characters,
+            or the billing project is deleted or under a closed quote)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: >
+            Billing project not found (global billing managers only; other callers get 403 for a billing project
+            that does not exist)
   '/api/v1alpha/billing_projects/{billing_project}/delete':
     post:
       summary: Delete billing project
@@ -1085,6 +1505,541 @@ paths:
           description: Forbidden - requires developer privileges
         '404':
           description: Billing project not found
+  '/api/v1alpha/billing_projects/{billing_project}/change_quote':
+    post:
+      summary: Move billing project to a different quote
+      description: >
+        Move a billing project to a different quote. Global billing managers only.
+
+
+        **Warning:** the billing project's whole spend history moves with it. The destination
+        quote's managers see all of its past spend (including spend the source quote paid for),
+        the source quote's managers no longer see it, and billing history reports it under the
+        destination quote. The billing project's limit is still checked against its all-time
+        spend, so it must cover past spend for jobs to keep running. The request must set
+        `acknowledge_history_move: true`.
+      tags: [Billing]
+      parameters:
+        - name: billing_project
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Billing project identifier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [quote_name, acknowledge_history_move]
+              properties:
+                quote_name:
+                  type: string
+                  description: Name of the destination quote
+                acknowledge_history_move:
+                  type: boolean
+                  enum: [true]
+                  description: Must be true, to confirm the caller accepts that spend history moves with the project
+                comment:
+                  type: string
+                  description: Optional audit comment
+      responses:
+        '200':
+          description: Billing project moved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  billing_project:
+                    type: string
+                  quote_name:
+                    type: string
+        '400':
+          description: >
+            Bad request (unknown field, acknowledge_history_move not true, limit would exceed destination quota,
+            etc.)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - the caller is not a global billing manager
+        '404':
+          description: Billing project or destination quote not found
+        '409':
+          description: The billing project was moved to another quote while the request was in progress; retry
+  '/api/v1alpha/billing_projects/{billing_project}/events':
+    get:
+      summary: Get billing project event log
+      description: >
+        Return the most recent 1000 events for a billing project. Requires VIEW_EVENTS
+        billing permission on the project's quote.
+      tags: [Billing]
+      parameters:
+        - name: billing_project
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Billing project identifier
+      responses:
+        '200':
+          description: List of billing project events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: integer
+                    timestamp:
+                      type: integer
+                      description: Unix epoch milliseconds
+                    actor:
+                      type: string
+                    action:
+                      type: string
+                    target_user:
+                      type: string
+                      nullable: true
+                    detail:
+                      type: string
+                      nullable: true
+                    comment:
+                      type: string
+                      nullable: true
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Billing project has never existed (global billing managers only)
+  '/api/v1alpha/quotes':
+    get:
+      summary: List quotes
+      description: >
+        List quotes visible to the caller. Global billing managers see all quotes;
+        other users see only quotes they manage.
+      tags: [Billing]
+      responses:
+        '200':
+          description: List of quotes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/QuoteSummary'
+        '401':
+          description: Unauthorized
+  '/api/v1alpha/quotes/{name}':
+    post:
+      summary: Create a quote
+      description: >
+        Create a new billing quote. Requires the create_quotes system permission. Repeating a create with
+        identical details for an open quote changes nothing and returns 200; a create whose name is taken by a
+        quote with different details (or a closed one) returns 409.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive, at most 100 characters)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cost_object, authorized_amount]
+              properties:
+                cost_object:
+                  type: string
+                  maxLength: 255
+                  description: Cost object / account code for this quote
+                authorized_amount:
+                  type: number
+                  description: >
+                    Authorized spending amount in USD. Required: only the built-in INTERNAL
+                    quote may be unlimited.
+                pi_name:
+                  type: string
+                  nullable: true
+                  maxLength: 255
+                pm_designee:
+                  type: string
+                  nullable: true
+                  maxLength: 255
+                description:
+                  type: string
+                  nullable: true
+                  maxLength: 1000
+                quote_number:
+                  type: string
+                  nullable: true
+                  maxLength: 100
+                comment:
+                  type: string
+                  nullable: true
+                  maxLength: 1000
+                  description: Optional audit comment
+      responses:
+        '200':
+          description: Quote created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+        '400':
+          description: >
+            Bad request (unknown field, missing cost_object, missing or invalid authorized_amount, name or text
+            too long)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - requires create_quotes permission
+        '409':
+          description: A quote with this name already exists with different details, or is closed
+    get:
+      summary: Get a quote
+      description: >
+        Get full details of a quote including managers and billing projects.
+        Requires VIEW_QUOTE billing permission.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      responses:
+        '200':
+          description: Quote details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuoteDetail'
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+    patch:
+      summary: Edit a quote
+      description: >
+        Update mutable fields on a quote (cost_object, pi_name, pm_designee,
+        description, quote_number, authorized_amount). Requires EDIT_QUOTE billing permission. Only the INTERNAL
+        quote may have an unlimited authorized_amount, and only global billing managers
+        may set it.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                cost_object:
+                  type: string
+                  maxLength: 255
+                pi_name:
+                  type: string
+                  nullable: true
+                  maxLength: 255
+                pm_designee:
+                  type: string
+                  nullable: true
+                  maxLength: 255
+                description:
+                  type: string
+                  nullable: true
+                  maxLength: 1000
+                quote_number:
+                  type: string
+                  nullable: true
+                  maxLength: 100
+                authorized_amount:
+                  oneOf:
+                    - type: number
+                    - type: string
+                      enum: [unlimited]
+                  nullable: true
+                comment:
+                  type: string
+                  nullable: true
+      responses:
+        '200':
+          description: Quote updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+        '400':
+          description: Bad request (e.g. unknown field, text too long, new amount less than sum of BP limits)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+  '/api/v1alpha/quotes/{name}/managers':
+    post:
+      summary: Add a quote manager
+      description: >
+        Add a user as a manager or owner of a quote. Requires ADD_MANAGER
+        billing permission (global billing managers only, for now). The INTERNAL
+        quote is managed by global billing managers only and cannot have owners
+        or managers.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user]
+              properties:
+                user:
+                  type: string
+                  description: Username to add
+                role:
+                  type: string
+                  enum: [owner, manager]
+                  default: manager
+                  description: Role to assign
+                comment:
+                  type: string
+                  nullable: true
+      responses:
+        '200':
+          description: Manager added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quote:
+                    type: string
+                  user:
+                    type: string
+                  role:
+                    type: string
+        '400':
+          description: Bad request (unknown field, missing user, invalid role, or the quote is INTERNAL)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+        '409':
+          description: >
+            User already has the other role on this quote. Repeating an add with the role the user already has
+            changes nothing and returns 200.
+  '/api/v1alpha/quotes/{name}/managers/{user}':
+    delete:
+      summary: Remove a quote manager
+      description: Remove a user from the managers of a quote. Requires MANAGE_MANAGERS billing permission.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+        - name: user
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Username to remove
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
+      responses:
+        '200':
+          description: Manager removed, or the user was not a manager of the quote (nothing changed)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  quote:
+                    type: string
+                  user:
+                    type: string
+        '400':
+          description: Bad request (invalid JSON, unknown field, or comment not a string or over 1000 characters)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+  '/api/v1alpha/quotes/{name}/events':
+    get:
+      summary: Get quote event log
+      description: >
+        Return the most recent 1000 events for a quote. Requires VIEW_EVENTS
+        billing permission.
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      responses:
+        '200':
+          description: List of quote events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: integer
+                    timestamp:
+                      type: integer
+                      description: Unix epoch milliseconds
+                    actor:
+                      type: string
+                    action:
+                      type: string
+                    target_user:
+                      type: string
+                      nullable: true
+                    target_project:
+                      type: string
+                      nullable: true
+                    detail:
+                      type: string
+                      nullable: true
+                    comment:
+                      type: string
+                      nullable: true
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+  '/api/v1alpha/quotes/{name}/close':
+    post:
+      summary: Close a quote
+      description: >
+        Close a quote. All billing projects under the quote must be closed or
+        moved to another quote first. Requires CLOSE_QUOTE billing permission
+        (global_bm or quote_owner).
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
+      responses:
+        '200':
+          description: Quote closed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+        '400':
+          description: >
+            Bad request (invalid JSON, unknown field, comment not a string or over 1000 characters, or open
+            billing projects still exist under the quote)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
+  '/api/v1alpha/quotes/{name}/reopen':
+    post:
+      summary: Reopen a closed quote
+      description: >
+        Reopen a quote that was previously closed. Requires CLOSE_QUOTE billing
+        permission (global_bm or quote_owner).
+      tags: [Billing]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Quote name (case-sensitive)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentOnlyBody'
+      responses:
+        '200':
+          description: Quote reopened
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+        '400':
+          description: Bad request (invalid JSON, unknown field, or comment not a string or over 1000 characters)
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden - insufficient billing permissions
+        '404':
+          description: Quote not found
   '/api/v1alpha/billing_limits/{billing_project}/edit':
     post:
       summary: Edit billing limits
@@ -1121,10 +2076,14 @@ paths:
                   limit:
                     type: number
                     description: Updated billing limit
+        '400':
+          description: >
+            Bad request (invalid limit, limit would exceed the quote's authorized_amount, or unlimited limit outside
+            the INTERNAL quote)
         '401':
           description: Unauthorized
         '403':
-          description: Forbidden - requires developer privileges
+          description: Forbidden - the billing project is closed
         '404':
           description: Billing project not found
   '/api/v1alpha/batches/{batch_id}/jobs/{job_id}/jvm_profile':
@@ -1713,9 +2672,6 @@ components:
           description: "Key-value pairs of attributes for the batch"
           additionalProperties:
             type: string
-        callback:
-          type: string
-          description: "Optional callback URL to notify when batch completes"
         token:
           type: string
           description: "Optional token for batch identification"
@@ -1727,53 +2683,256 @@ components:
     CreateJobRequest:
       type: object
       required:
-        - job_spec
+        - job_id
+        - process
       properties:
-        job_spec:
+        job_id:
+          type: integer
+          description: "Job ID, unique within the batch update. Job ids must be contiguous and increasing across the job specs in a request."
+        process:
+          description: "What the job executes. A sum type discriminated by the 'type' field."
+          oneOf:
+            - $ref: '#/components/schemas/DockerProcess'
+            - $ref: '#/components/schemas/JvmProcess'
+          discriminator:
+            propertyName: type
+            mapping:
+              docker: '#/components/schemas/DockerProcess'
+              jvm: '#/components/schemas/JvmProcess'
+        always_copy_output:
+          type: boolean
+          description: "Copy output files even if the job fails"
+        always_run:
+          type: boolean
+          description: "Run this job even if its parents failed or the batch was cancelled"
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
+          description: "Key-value pairs of attributes for the job"
+        env:
+          type: array
+          description: "Environment variables"
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              value:
+                type: string
+        cloudfuse:
+          type: array
+          description: "Cloud storage buckets to mount with FUSE"
+          items:
+            type: object
+            required:
+              - bucket
+              - mount_path
+              - read_only
+            properties:
+              bucket:
+                type: string
+                minLength: 1
+                description: "Name of the bucket to mount"
+              mount_path:
+                type: string
+                minLength: 1
+                description: "Path at which to mount the bucket in the container"
+              read_only:
+                type: boolean
+                description: "Mount the bucket read-only"
+        input_files:
+          type: array
+          description: "Files to copy into the job's container before it runs"
+          items:
+            $ref: '#/components/schemas/FileTransfer'
+        output_files:
+          type: array
+          description: "Files to copy out of the job's container after it runs"
+          items:
+            $ref: '#/components/schemas/FileTransfer'
+        mount_tokens:
+          type: boolean
+          description: "Mount user tokens into the container"
+        network:
+          type: string
+          enum: ["public", "private"]
+          description: "Network access for the job"
+        n_max_attempts:
+          type: integer
+          description: "Maximum number of times this job may be attempted"
+        unconfined:
+          type: boolean
+          description: "Run the container without default security confinement"
+        parent_ids:
+          type: array
+          items:
+            type: integer
+          description: "IDs of jobs this job depends on (alias for absolute_parent_ids)"
+        absolute_parent_ids:
+          type: array
+          items:
+            type: integer
+          description: "Batch-wide IDs of jobs this job depends on"
+        in_update_parent_ids:
+          type: array
+          items:
+            type: integer
+          description: "IDs, relative to the current update, of jobs this job depends on"
+        absolute_job_group_id:
+          type: integer
+          description: "Batch-wide ID of the job group this job belongs to"
+        in_update_job_group_id:
+          type: integer
+          description: "ID, relative to the current update, of the job group this job belongs to"
+        port:
+          type: integer
+          description: "Port to expose"
+        regions:
+          type: array
+          items:
+            type: string
+          description: "Regions in which this job may be scheduled"
+        requester_pays_project:
+          type: string
+          description: "Project to bill for accessing requester-pays buckets"
+        resources:
+          type: object
+          properties:
+            cpu:
+              type: string
+              pattern: '^[+]?((?:[0-9]*[.])?[0-9]+)([m])?$'
+              description: "CPU request, e.g. '1' or '500m'"
+            memory:
+              description: "Memory request: either a quantity, e.g. '3.75Gi', or a memory type"
+              oneOf:
+                - type: string
+                  pattern: '^[+]?((?:[0-9]*[.])?[0-9]+)([KMGTP][i]?)?B?$'
+                - type: string
+                  enum: ["lowmem", "standard", "highmem"]
+            storage:
+              type: string
+              pattern: '^[+]?((?:[0-9]*[.])?[0-9]+)([KMGTP][i]?)?B?$'
+              description: "Storage request, e.g. '10Gi'"
+            machine_type:
+              type: string
+              description: "Specific machine type on which to run the job"
+            preemptible:
+              type: boolean
+              description: "Whether the job may run on a preemptible instance"
+        secrets:
+          type: array
+          description: "Kubernetes secrets to mount into the container"
+          items:
+            type: object
+            required:
+              - namespace
+              - name
+              - mount_path
+            properties:
+              namespace:
+                type: string
+                pattern: '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$'
+                maxLength: 253
+              name:
+                type: string
+                pattern: '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$'
+                maxLength: 253
+              mount_path:
+                type: string
+        service_account:
           type: object
           required:
-            - command
+            - namespace
+            - name
           properties:
-            command:
-              type: array
-              items:
-                type: string
-              description: "Command to execute"
-            env:
-              type: object
-              additionalProperties:
-                type: string
-              description: "Environment variables"
-            port:
-              type: integer
-              description: "Port to expose"
-            resources:
-              type: object
-              properties:
-                cpu:
-                  type: string
-                memory:
-                  type: string
-                storage:
-                  type: string
-            service_account:
-              type: object
-              properties:
-                namespace:
-                  type: string
-                name:
-                  type: string
-            timeout:
-              type: integer
-              description: "Job timeout in seconds"
-            attributes:
-              type: object
-              additionalProperties:
-                type: string
-              description: "Job attributes"
-            callback:
+            namespace:
               type: string
-              description: "Callback URL"
+              pattern: '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$'
+              maxLength: 253
+            name:
+              type: string
+              pattern: '^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$'
+              maxLength: 253
+        timeout:
+          type: number
+          exclusiveMinimum: 0
+          description: "Job timeout in seconds"
+        user_code:
+          type: string
+          description: "The user code that created this job, for display purposes"
+
+    FileTransfer:
+      type: object
+      required:
+        - from
+        - to
+      properties:
+        from:
+          type: string
+          description: "Source path"
+        to:
+          type: string
+          description: "Destination path"
+
+    DockerProcess:
+      type: object
+      required:
+        - type
+        - command
+        - image
+      properties:
+        type:
+          type: string
+          enum: ["docker"]
+        command:
+          type: array
+          items:
+            type: string
+          description: "Command to execute in the container"
+        image:
+          type: string
+          description: "Docker image to run"
+        mount_docker_socket:
+          type: boolean
+          deprecated: true
+          description: "DEPRECATED. No longer supported; requests with this set to true are rejected."
+
+    JvmProcess:
+      type: object
+      required:
+        - type
+        - jar_spec
+        - command
+      properties:
+        type:
+          type: string
+          enum: ["jvm"]
+        jar_spec:
+          type: object
+          required:
+            - type
+            - value
+          properties:
+            type:
+              type: string
+              enum: ["git_revision", "jar_url"]
+              description: "How the JAR is specified"
+            value:
+              type: string
+              description: "The git revision or JAR URL"
+        command:
+          type: array
+          items:
+            type: string
+          description: "Command to pass to the JVM entryway"
+        profile:
+          type: boolean
+          description: "Enable JVM profiling"
+        spark_version:
+          type: string
+          pattern: '^\d+\.\d+\.\d+$'
+          description: "Spark version that this version of hail requires, e.g. '3.5.3'"
 
     CreateBillingProjectRequest:
       type: object
@@ -1815,9 +2974,6 @@ components:
           type: integer
           description: "Optional number of failures after which to cancel the job group"
           minimum: 1
-        callback:
-          type: string
-          description: "Optional callback URL to notify when job group completes"
 
     BatchFastUpdateRequest:
       type: object
@@ -1854,9 +3010,6 @@ components:
           description: "Key-value pairs of attributes for the batch"
           additionalProperties:
             type: string
-        callback:
-          type: string
-          description: "Optional callback URL to notify when batch completes"
         cancel_after_n_failures:
           type: integer
           description: "Optional number of failures after which to cancel the batch"
@@ -2100,7 +3253,7 @@ components:
     BillingProjectResponse:
       type: object
       properties:
-        name:
+        billing_project:
           type: string
           description: "Name of the billing project"
         status:
@@ -2111,11 +3264,48 @@ components:
           type: array
           items:
             type: string
-          description: "List of users with access to this billing project"
+          description: "Usernames of the billing project's members"
+        user_roles:
+          type: array
+          items:
+            type: object
+            properties:
+              user:
+                type: string
+              roles:
+                type: array
+                items:
+                  type: string
+                description: >
+                  The user's roles relevant to this billing project, as "<billing_project>:member" or
+                  "<quote>:owner" / "<quote>:manager"
+          description: "Billing project members and the managers of its quote, with their roles"
         limit:
           type: number
           description: "Billing limit in dollars"
           nullable: true
+        quote_id:
+          type: integer
+        quote_name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        accrued_cost:
+          type: number
+          description: "Total cost accrued by the billing project, in dollars"
+        remaining:
+          type: number
+          nullable: true
+          description: "Limit minus accrued cost, or null if unlimited"
+        can_view_quote:
+          type: boolean
+          description: "Whether the caller can view the billing project's quote"
+        billing_role:
+          type: string
+          enum: ["global_bm", "quote_owner", "quote_manager", "bp_member"]
+          nullable: true
+          description: "The caller's billing role for this project (only present on the single-project endpoint)"
 
     BillingProjectListResponse:
       type: object
@@ -2134,6 +3324,10 @@ components:
         instance_name:
           type: string
           description: "Name of the instance that ran the attempt"
+        location:
+          type: string
+          description: "Zone or region where the attempt ran (e.g. 'us-central1-a')"
+          nullable: true
         start_time:
           type: string
           format: date-time
@@ -2159,6 +3353,163 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/JobAttemptResponse'
+
+    JobPreemptionCostsResponse:
+      type: object
+      properties:
+        retried_attempts_cost:
+          type: number
+          description: "Summed cost in USD of the job's retried attempts: every attempt except its outcome attempt and cancelled attempts. Null unless the job is finished and at least one of its attempts was billed for preemptible resources."
+          nullable: true
+        projected_nonpreemptible_cost:
+          type: number
+          description: "What the job's outcome attempt would have cost in USD at the non-preemptible rates in effect when it started. Null unless the job succeeded on preemptible resources and every non-preemptible rate was found."
+          nullable: true
+
+    JobListPage:
+      type: object
+      properties:
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobListEntry'
+        include:
+          type: array
+          description: "The requested includes, deduplicated, in a fixed order; [] if none."
+          items:
+            type: string
+        pagination:
+          $ref: '#/components/schemas/JobListPagination'
+
+    JobListEntry:
+      type: object
+      description: "Every key is always present: null when not requested, or when there's no value."
+      properties:
+        job_id:
+          type: integer
+        job_group_id:
+          type: integer
+        name:
+          type: string
+          nullable: true
+        state:
+          type: string
+        start_time:
+          type: integer
+          nullable: true
+          description: "The earliest start of any attempt, in epoch milliseconds."
+        end_time:
+          type: integer
+          nullable: true
+          description: "The latest attempt's end, in epoch milliseconds; only once the job's state is terminal."
+        latest_attempt_duration:
+          type: integer
+          nullable: true
+          description: >
+            The latest attempt's run time in milliseconds; null while it runs, or while the job
+            waits to be retried. end_time − start_time is instead the whole job's wall-clock time,
+            retries included.
+        exit_code:
+          type: integer
+          nullable: true
+        cost:
+          type: number
+          nullable: true
+          description: "Total cost in US dollars; null for a job that never ran."
+        attempts:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/JobListAttempt'
+        parent_ids:
+          type: array
+          nullable: true
+          items:
+            type: integer
+        parent_ids_truncated:
+          type: boolean
+          nullable: true
+          description: >
+            With include=parent_ids: true only for a job with more parents than a page's
+            parent-edge budget, returned alone with as many as fit.
+
+    JobListAttempt:
+      type: object
+      properties:
+        attempt_id:
+          type: string
+        instance_name:
+          type: string
+          nullable: true
+        start_time:
+          type: integer
+          nullable: true
+        end_time:
+          type: integer
+          nullable: true
+        reason:
+          type: string
+          nullable: true
+        cost_per_hour:
+          type: number
+          nullable: true
+          description: >
+            With include=attempts.cost_per_hour: US dollars per hour. Best-effort: null when the
+            attempt's resource records are gone, which is expected for older batches.
+
+    JobListPageLink:
+      type: object
+      description: >
+        The next page in one direction: replace scan_start_job_id and scan_direction in the
+        original query with these, keeping its other parameters (filter, recursive, ...).
+      properties:
+        scan_start_job_id:
+          type: integer
+        scan_direction:
+          type: string
+          enum: [forward, backward]
+
+    JobListPagination:
+      type: object
+      properties:
+        first_job_id:
+          type: integer
+          nullable: true
+        last_job_id:
+          type: integer
+          nullable: true
+        next_page:
+          $ref: '#/components/schemas/JobListPageLink'
+          nullable: true
+        previous_page:
+          $ref: '#/components/schemas/JobListPageLink'
+          nullable: true
+        page_end_reason:
+          type: string
+          nullable: true
+          enum: [limit, scan_size, parent_edges, boundary]
+          description: >
+            Why the page ended: limit (full), scan_size (the window ran out), parent_edges (the
+            parent-edge budget ran out), boundary (the end of scan_range: nothing more this way),
+            or null for limit=0.
+        scan_range:
+          type: object
+          properties:
+            min:
+              type: integer
+              nullable: true
+            max:
+              type: integer
+              nullable: true
+            stable_below_job_id:
+              type: integer
+              description: "No job with a lower id can still appear in the batch."
+        total_jobs:
+          type: integer
+          nullable: true
+          description: >
+            With include=total_jobs: the exact number of matching jobs, or null when that could
+            be too costly to count. Never approximate.
 
     ResourceUsageResponse:
       type: object
@@ -2456,3 +3807,107 @@ components:
         job_group_id:
           type: integer
           description: "ID of the created job group"
+
+    CommentOnlyBody:
+      type: object
+      additionalProperties: false
+      properties:
+        comment:
+          type: string
+          nullable: true
+          maxLength: 1000
+          description: Optional audit comment
+    QuoteSummary:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        cost_object:
+          type: string
+        authorized_amount:
+          type: number
+          nullable: true
+          description: "Authorized spending in USD. Null (unlimited) only for the INTERNAL quote"
+        pi_name:
+          type: string
+          nullable: true
+        pm_designee:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [open, closed]
+        quote_number:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        time_created:
+          type: integer
+          description: "Unix epoch milliseconds"
+
+    QuoteDetail:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        billing_role:
+          type: string
+          enum: ["global_bm", "quote_owner", "quote_manager"]
+          description: "The caller's billing role for this quote"
+        cost_object:
+          type: string
+        authorized_amount:
+          type: number
+          nullable: true
+          description: "Authorized spending in USD. Null (unlimited) only for the INTERNAL quote"
+        pi_name:
+          type: string
+          nullable: true
+        pm_designee:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [open, closed]
+        quote_number:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        time_created:
+          type: integer
+          description: "Unix epoch milliseconds"
+        managers:
+          type: array
+          items:
+            type: object
+            properties:
+              user:
+                type: string
+              role:
+                type: string
+                enum: [owner, manager]
+        billing_projects:
+          type: array
+          items:
+            type: object
+            properties:
+              billing_project:
+                type: string
+              status:
+                type: string
+              limit:
+                type: number
+                nullable: true
+              accrued_cost:
+                type: number
+              remaining:
+                type: number
+                nullable: true

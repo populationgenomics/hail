@@ -5,7 +5,7 @@ import os
 import re
 import typing
 from contextlib import AsyncExitStack
-from typing import List, NoReturn, Optional, Union
+from typing import Any, Dict, List, NoReturn, Optional, Union
 from urllib.parse import urlparse
 
 import aiohttp_session
@@ -78,6 +78,12 @@ AUTH_ROOT = os.path.dirname(os.path.abspath(__file__))
 is_test_deployment = DEFAULT_NAMESPACE != 'default'
 
 deploy_config = get_deploy_config()
+
+# Shared by every service's host like the session cookie (gear/session.py), so opting in here
+# applies to batch and ci too. Set and cleared in the browser; both must use the same attributes.
+REACT_UI_TRIAL_COOKIE_ATTRS = (
+    f'Domain={deploy_config._domain}; Path={deploy_config._base_path or "/"}; SameSite=Lax; Secure'
+)
 
 routes = web.RouteTableDef()
 
@@ -480,8 +486,11 @@ async def callback(request) -> web.Response:
             'login_id': user['login_id'],
             'inactive_timeout_days': INACTIVE_USER_TIMEOUT_DAYS,
         }
+        userdata = dict(user)
+        userdata['system_permissions'] = {}
+        userdata = typing.cast(UserData, userdata)
         return await render_template(
-            'auth', request, user, 'account-error.html', page_context, status_code=web.HTTPUnauthorized.status_code
+            'auth', request, userdata, 'account-error.html', page_context, status_code=web.HTTPUnauthorized.status_code
         )
 
     if user['state'] == 'creating':
@@ -540,7 +549,23 @@ async def create_user(request: web.Request, _) -> web.Response:
 @web_security_headers_login_page
 @auth.maybe_authenticated_user
 async def user_page(request: web.Request, userdata: Optional[UserData]) -> web.Response:
-    context_dict = {'cloud': CLOUD, **({'next_page': request.query['next']} if 'next' in request.query else {})}
+    if userdata and request.cookies.get('hail_react_ui_trial') == '1':
+        # display_name/trial_bp_name aren't declared on UserData, but are present on the underlying
+        # DB row (see users.html/user.html, which read them the same way via Jinja).
+        raw_userdata = typing.cast(Dict[str, Any], userdata)
+        page_context = {
+            'username': userdata['username'],
+            'gsa_display_name': raw_userdata['display_name'],
+            'trial_bp_name': raw_userdata['trial_bp_name'],
+            'react_ui_cookie_attrs': REACT_UI_TRIAL_COOKIE_ATTRS,
+        }
+        return await render_template('auth', request, userdata, 'user_react.html', page_context)
+
+    context_dict = {
+        'cloud': CLOUD,
+        'react_ui_cookie_attrs': REACT_UI_TRIAL_COOKIE_ATTRS,
+        **({'next_page': request.query['next']} if 'next' in request.query else {}),
+    }
 
     return await render_template('auth', request, userdata, 'user.html', context_dict)
 
@@ -944,6 +969,44 @@ async def rest_logout(request: web.Request, _) -> web.Response:
     return web.Response(status=200)
 
 
+async def check_inactive_user_from_login_id_or_hail_identity_id(
+    db: Database, login_id_or_hail_identity_uid: str
+) -> Optional[UserData]:
+    users = [
+        x
+        async for x in db.select_and_fetchall(
+            "SELECT * FROM users WHERE (login_id = %s OR hail_identity_uid = %s) AND state = 'inactive';",
+            (login_id_or_hail_identity_uid, login_id_or_hail_identity_uid),
+        )
+    ]
+    if len(users) != 1:
+        return None
+    userdata = dict(users[0])
+    userdata['system_permissions'] = {}
+    return typing.cast(UserData, userdata)
+
+
+async def check_inactive_user_from_hail_session_id(db: Database, session_id: str) -> Optional[UserData]:
+    users = [
+        x
+        async for x in db.select_and_fetchall(
+            """
+SELECT users.*
+FROM users
+INNER JOIN sessions ON users.id = sessions.user_id
+WHERE users.state = 'inactive' AND sessions.session_id = %s
+  AND (ISNULL(sessions.max_age_secs) OR (NOW() < TIMESTAMPADD(SECOND, sessions.max_age_secs, sessions.created)));
+""",
+            session_id,
+        )
+    ]
+    if len(users) != 1:
+        return None
+    userdata = dict(users[0])
+    userdata['system_permissions'] = {}
+    return typing.cast(UserData, userdata)
+
+
 async def get_userinfo(request: web.Request, auth_token: str) -> UserData:
     flow_client = request.app[AppKeys.FLOW_CLIENT]
     client_session = request.app[AppKeys.CLIENT_SESSION]
@@ -976,9 +1039,19 @@ WHERE id = %s;
 
 
 async def get_userinfo_from_login_id_or_hail_identity_id(
-    request: web.Request, login_id_or_hail_idenity_uid: str
+    request: web.Request, login_id_or_hail_identity_uid: str
 ) -> UserData:
     db = request.app[AppKeys.DB]
+
+    inactive_user = await check_inactive_user_from_login_id_or_hail_identity_id(db, login_id_or_hail_identity_uid)
+    if inactive_user is not None:
+        log.info(
+            f'Inactive user {inactive_user["username"]} found for login id or Hail identity id {login_id_or_hail_identity_uid}.'
+        )
+        raise web.HTTPForbidden(
+            text='Your Hail account is inactive. Please contact a Hail administrator to reactivate.',
+            headers={'X-Hail-Auth-Reason': 'inactive-account'},
+        )
 
     users = [
         x
@@ -988,12 +1061,12 @@ SELECT users.*
 FROM users
 WHERE (users.login_id = %s OR users.hail_identity_uid = %s) AND users.state = 'active'
 """,
-            (login_id_or_hail_idenity_uid, login_id_or_hail_idenity_uid),
+            (login_id_or_hail_identity_uid, login_id_or_hail_identity_uid),
         )
     ]
 
     if len(users) != 1:
-        log.info('Unknown login id')
+        log.info('Unknown login id or hail identity')
         raise web.HTTPUnauthorized()
 
     user = users[0]
@@ -1027,6 +1100,14 @@ async def get_userinfo_from_hail_session_id(request: web.Request, session_id: st
         return None
 
     db = request.app[AppKeys.DB]
+    inactive_user = await check_inactive_user_from_hail_session_id(db, session_id)
+    if inactive_user is not None:
+        log.info(f'Inactive user {inactive_user["username"]} found for Hail session.')
+        raise web.HTTPForbidden(
+            text='Your Hail account is inactive. Please contact a Hail administrator to reactivate.',
+            headers={'X-Hail-Auth-Reason': 'inactive-account'},
+        )
+
     users = [
         x
         async for x in db.select_and_fetchall(

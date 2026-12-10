@@ -1,12 +1,19 @@
 import logging
 import math
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
+
+from ...driver.exceptions import LocalSSDNotSupportedError
 
 log = logging.getLogger('utils')
 
 GCP_MAX_PERSISTENT_SSD_SIZE_GIB = 64 * 1024
 
 GCP_MACHINE_FAMILY = 'n1'
+
+# The share of autoscaled pool instances created as n4 rather than GCP_MACHINE_FAMILY, while n4 is
+# rolled out gradually: n4's CPU and Hyperdisk quotas are too small to move the pools over at once.
+# Jobs are still sized for GCP_MACHINE_FAMILY, which never has more memory per core than n4.
+GCP_POOL_N4_FRACTION = 0.2
 
 MEMORY_PER_CORE_MIB = {
     ('n1', 'standard'): 3840,
@@ -15,6 +22,9 @@ MEMORY_PER_CORE_MIB = {
     ('n2', 'standard'): 4096,
     ('n2', 'highmem'): 8192,
     ('n2', 'highcpu'): 1024,
+    ('n4', 'standard'): 4096,
+    ('n4', 'highmem'): 8192,
+    ('n4', 'highcpu'): 2048,
 }
 
 
@@ -158,6 +168,44 @@ n2_highcpu_machines = {
     for cores in [2, 4, 8, 16, 32, 48, 64, 80, 96]
 }
 
+# N4 machines cores: 2, 4, 8, 16, 32, 48, 64, 80
+
+# N4 Standard mem: 4 * cores GiB
+n4_standard_machines = {
+    f'n4-standard-{cores}': MachineTypeParts(
+        cores=cores,
+        memory=gib_to_bytes(4 * cores),
+        gpu_config=None,
+        machine_family='n4',
+        worker_type='standard',
+    )
+    for cores in [2, 4, 8, 16, 32, 48, 64, 80]
+}
+
+# N4 Highmem mem: 8 * cores GiB
+n4_highmem_machines = {
+    f'n4-highmem-{cores}': MachineTypeParts(
+        cores=cores,
+        memory=gib_to_bytes(8 * cores),
+        gpu_config=None,
+        machine_family='n4',
+        worker_type='highmem',
+    )
+    for cores in [2, 4, 8, 16, 32, 48, 64, 80]
+}
+
+# N4 Highcpu mem: 2 * cores GiB
+n4_highcpu_machines = {
+    f'n4-highcpu-{cores}': MachineTypeParts(
+        cores=cores,
+        memory=gib_to_bytes(2 * cores),
+        gpu_config=None,
+        machine_family='n4',
+        worker_type='highcpu',
+    )
+    for cores in [2, 4, 8, 16, 32, 48, 64, 80]
+}
+
 MACHINE_TYPE_TO_PARTS = {
     **n1_standard_t4_machines,
     **n1_highmem_t4_machines,
@@ -168,6 +216,9 @@ MACHINE_TYPE_TO_PARTS = {
     **n2_standard_machines,
     **n2_highmem_machines,
     **n2_highcpu_machines,
+    **n4_standard_machines,
+    **n4_highmem_machines,
+    **n4_highcpu_machines,
     'n2-highmem-128': MachineTypeParts(
         cores=128,
         memory=gib_to_bytes(864),
@@ -330,6 +381,16 @@ def family_worker_type_cores_to_gcp_machine_type(family: str, worker_type: str, 
     return f'{family}-{worker_type}-{cores}'
 
 
+def gcp_pool_rollout_machine_type(cores: int, worker_type: str, draw: float) -> Optional[str]:
+    """The n4 machine type a new autoscaled pool instance is rolled out onto, given a uniform random
+    `draw` in [0, 1): an n4 machine type for a GCP_POOL_N4_FRACTION share of draws, and None for the
+    rest or when n4 has no machine type with this worker type and core count."""
+    n4_machine_type = family_worker_type_cores_to_gcp_machine_type('n4', worker_type, cores)
+    if draw < GCP_POOL_N4_FRACTION and n4_machine_type in MACHINE_TYPE_TO_PARTS:
+        return n4_machine_type
+    return None
+
+
 def gcp_worker_memory_per_core_mib(machine_family: str, worker_type: str) -> int:
     machine_worker_key = (machine_family, worker_type)
     assert machine_worker_key in MEMORY_PER_CORE_MIB, machine_worker_key
@@ -367,7 +428,70 @@ N2_MIN_LOCAL_SSD_COUNT_BY_CORES = {
 }
 
 
+# N4 has no Persistent Disk or Local SSD support at all — it is Hyperdisk-only.
+# https://docs.cloud.google.com/compute/docs/general-purpose-machines#n4-standard_1
+def gcp_boot_disk_type(machine_family: str) -> str:
+    if machine_family == 'n4':
+        return 'hyperdisk-balanced'
+    return 'pd-ssd'
+
+
+def gcp_data_disk_type(machine_family: str) -> str:
+    if machine_family == 'n4':
+        return 'hyperdisk-balanced'
+    return 'pd-ssd'
+
+
+def gcp_external_storage_disk_type(machine_family: str) -> str:
+    """The type of the disk a pool worker creates and attaches for a job whose storage request
+    doesn't fit on the instance's data disk."""
+    if machine_family == 'n4':
+        return 'hyperdisk-balanced'
+    return 'pd-ssd'
+
+
+def gcp_data_disk_device_name(machine_family: str, machine_type: str) -> str:
+    # Hyperdisk (n4) is NVMe-attached, like g2's local NVMe SSD, rather than the SCSI 'sdb'
+    # device used by classic Persistent Disk.
+    if machine_family == 'n4' or 'g2' in machine_type:
+        return 'nvme0n2'
+    return 'sdb'
+
+
+# Provisioned IOPS and throughput for Hyperdisk Balanced volumes. GCE bills a monthly rate for
+# anything provisioned above the free baselines (see gcp_hyperdisk_performance_overrides).
+# https://docs.cloud.google.com/compute/docs/disks/hd-types/hyperdisk-balanced (see "Hyperdisk
+# Balanced pricing" / "baseline performance").
+#
+# If we don't specify these values explicitly, GCP scales IOPS and throughput with disk size.
+GCP_HYPERDISK_BALANCED_IOPS = 3000
+GCP_HYPERDISK_BALANCED_THROUGHPUT_MIB_PER_SEC = 350
+
+
+def gcp_hyperdisk_performance_overrides(disk_type: str) -> Dict[str, str]:
+    """Extra disk fields (in an instance's `disks[].initializeParams`, or in the body of a
+    standalone disk insert) to pin a Hyperdisk-family disk's provisioned IOPS and throughput, so
+    GCP does not scale them with disk size.
+
+    The first 3,000 provisioned IOPS and 140 MiB/s of provisioned throughput on a Hyperdisk
+    Balanced volume are free; anything above these baselines is billed. IOPS is pinned at the
+    free baseline (GCP_HYPERDISK_BALANCED_IOPS). Throughput is deliberately pinned above it
+    (GCP_HYPERDISK_BALANCED_THROUGHPUT_MIB_PER_SEC), and the excess is billed.
+
+    Returns {} for non-Hyperdisk disk types, since provisionedIops/provisionedThroughput are
+    rejected by the API for e.g. pd-ssd."""
+    if disk_type == 'hyperdisk-balanced':
+        return {
+            'provisionedIops': str(GCP_HYPERDISK_BALANCED_IOPS),
+            'provisionedThroughput': str(GCP_HYPERDISK_BALANCED_THROUGHPUT_MIB_PER_SEC),
+        }
+    return {}
+
+
 def gcp_local_ssd_count(machine_family: str, cores: int) -> int:
+    if machine_family == 'n4':
+        # n4 supports zero local SSDs; never fall through to the generic non-n2 `return 1`
+        raise LocalSSDNotSupportedError(machine_family)
     if machine_family != 'n2':
         return 1
     count = N2_MIN_LOCAL_SSD_COUNT_BY_CORES.get(cores)

@@ -53,15 +53,15 @@ apt-get update
 apt-get install -y build-essential linux-headers-$(uname -r)
 
 echo "=== Downloading NVIDIA driver ==="
-wget --no-verbose https://us.download.nvidia.com/XFree86/Linux-x86_64/595.71.05/NVIDIA-Linux-x86_64-595.71.05.run
-echo "36203b8960b7e49c8a42f6ba1f5863cde34a05e93d2b24b798af06dd846f6b82  NVIDIA-Linux-x86_64-595.71.05.run" | sha256sum -c
-chmod +x NVIDIA-Linux-x86_64-595.71.05.run
+wget --no-verbose https://us.download.nvidia.com/XFree86/Linux-x86_64/595.112.07/NVIDIA-Linux-x86_64-595.112.07.run
+echo "1a38ecd538a2da6232a7330184063af59e9fc946c908cca555bd07909848b9f0  NVIDIA-Linux-x86_64-595.112.07.run" | sha256sum -c
+chmod +x NVIDIA-Linux-x86_64-595.112.07.run
 
 echo "=== Running NVIDIA driver installer ==="
 touch /var/log/nvidia-installer.log
 tail -f /var/log/nvidia-installer.log &
 NVIDIA_LOG_PID=$!
-./NVIDIA-Linux-x86_64-595.71.05.run --silent
+./NVIDIA-Linux-x86_64-595.112.07.run --silent
 kill $NVIDIA_LOG_PID
 
 echo "=== Installing NVIDIA container toolkit ==="
@@ -79,15 +79,8 @@ export HOME=/root
 docker-credential-gcr configure-docker --include-artifact-registry
 docker pull {{ global.docker_root_image }}
 
-echo "=== Disabling algif_aead kernel module (copy.fail / CVE-2026-31431) ==="
-echo "install algif_aead /bin/false" > /etc/modprobe.d/disable-algif.conf
-rmmod algif_aead 2>/dev/null || true
-
-echo "=== Blacklisting ESP modules (copy.fail2) ==="
-cat > /etc/modprobe.d/blocklist-esp.conf << 'EOF'
-blacklist esp4
-blacklist esp6
-EOF
+echo "install sctp /bin/false" > /etc/modprobe.d/disable-sctp.conf
+rmmod sctp 2>/dev/null || true
 
 echo "=== Enabling Docker debug logging ==="
 jq '.debug = true' /etc/docker/daemon.json > daemon.json.tmp

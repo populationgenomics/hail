@@ -3,9 +3,8 @@ package is.hail.expr.ir
 import is.hail.annotations._
 import is.hail.asm4s._
 import is.hail.asm4s.implicits.valueToRichCodeInputBuffer
-import is.hail.backend.{ExecuteContext, HailStateManager, HailTaskContext, TaskFinalizer}
+import is.hail.backend.{ExecuteContext, HailTaskContext, TaskFinalizer}
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.ir.{Memoized => M}
 import is.hail.expr.ir.Scope._
@@ -30,6 +29,9 @@ import is.hail.types.physical.stypes.interfaces._
 import is.hail.types.physical.stypes.primitives.{SInt64, SInt64Value}
 import is.hail.types.virtual._
 import is.hail.utils._
+import is.hail.variant.ReferenceGenomeEnv
+
+import scala.collection.immutable.ArraySeq
 
 import java.io.{Closeable, InputStream}
 
@@ -39,13 +41,17 @@ import org.json4s.JsonAST.JString
 import org.json4s.jackson.JsonMethods
 
 object TableIR {
-  def read(fs: FS, path: String, dropRows: Boolean = false, requestedType: Option[TableType] = None)
-    : TableRead = {
-    val successFile = path + "/_SUCCESS"
-    if (!fs.isFile(path + "/_SUCCESS"))
-      fatal(s"write failed: file not found: $successFile")
+  def read(
+    fs: FS,
+    rgs: ReferenceGenomeEnv,
+    path: String,
+    dropRows: Boolean = false,
+    requestedType: Option[TableType] = None,
+  ): TableRead = {
+    if (!StoredDataset.isCommitted(fs, path))
+      fatal(s"write failed: file not found: $path/_SUCCESS")
 
-    val tr = TableNativeReader.read(fs, path, None)
+    val tr = TableNativeReader.read(fs, rgs, path, None)
     TableRead(requestedType.getOrElse(tr.fullType), dropRows = dropRows, tr)
   }
 
@@ -56,9 +62,9 @@ object TableIR {
     new TableIROps(ir)
 }
 
-sealed abstract class TableIR extends BaseIR {
+sealed abstract class TableIR(tag: Tag) extends BaseIR(tag) {
   override def typ: TableType
-
+  override def deepCopy: TableIR = super.deepCopy.asInstanceOf[TableIR]
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR
 }
 
@@ -70,8 +76,8 @@ final class TableIROps(val tir: TableIR) extends AnyVal {
 
   def getGlobals: IR = TableGetGlobals(tir)
 
-  def mapGlobals(f: Atom => IR): TableIR =
-    TableMapGlobals(tir, f(global))
+  def mapGlobals(f: (Atom, Atom) => IR) =
+    TableMapGlobals(tir, f(global, row))
 
   def mapRows(f: (Atom, Atom) => IR): TableIR =
     TableMapRows(tir, f(global, row))
@@ -135,7 +141,7 @@ case class TableLiteral(
   rvd: RVD,
   enc: AbstractTypedCodecSpec,
   encodedGlobals: Array[Array[Byte]],
-) extends TableIR {
+) extends TableIR(new Tag(Tag.TableLiteral)) {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq.empty
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableLiteral = {
@@ -145,16 +151,28 @@ case class TableLiteral(
 }
 
 object TableReader {
-  implicit val formats: Formats = RelationalSpec.formats + ShortTypeHints(
-    List(classOf[TableNativeZippedReader])
-  ) + new NativeReaderOptionsSerializer()
 
-  def fromJValue(fs: FS, jv: JValue): TableReader = {
+  /** Formats that read types, parsing them against `rgs`. */
+  def formats(rgs: ReferenceGenomeEnv): Formats = typeFormats(Some(rgs))
+
+  /** Formats that write types but cannot read them. */
+  def formats: Formats = writeOnlyFormats
+
+  private[this] lazy val writeOnlyFormats: Formats = typeFormats(None)
+
+  private def typeFormats(rgs: Option[ReferenceGenomeEnv]): Formats =
+    RelationalSpec.typeFormats(rgs) + ShortTypeHints(
+      List(classOf[TableNativeZippedReader])
+    ) + new NativeReaderOptionsSerializer(rgs)
+
+  def fromJValue(fs: FS, rgs: ReferenceGenomeEnv, jv: JValue): TableReader = {
+    implicit val formats: Formats = TableReader.formats(rgs)
     (jv \ "name").extract[String] match {
-      case "TableNativeReader" => TableNativeReader.fromJValue(fs, jv)
-      case "TableFromBlockMatrixNativeReader" => TableFromBlockMatrixNativeReader.fromJValue(fs, jv)
-      case "StringTableReader" => StringTableReader.fromJValue(fs, jv)
-      case "AvroTableReader" => AvroTableReader.fromJValue(jv)
+      case "TableNativeReader" => TableNativeReader.fromJValue(fs, rgs, jv)
+      case "TableFromBlockMatrixNativeReader" =>
+        TableFromBlockMatrixNativeReader.fromJValue(fs, rgs, jv)
+      case "StringTableReader" => StringTableReader.fromJValue(fs, rgs, jv)
+      case "AvroTableReader" => AvroTableReader.fromJValue(jv, rgs)
       case _ => jv.extract[TableReader]
     }
   }
@@ -211,7 +229,7 @@ object LoweredTableReader extends Logging {
         .streamAgg { x =>
           M.eval {
             ApplyAggOp(Count())().flatMap { n =>
-              M.lift[AGG.type] {
+              M.interleave(AGG) {
                 def aggOrderedCount(a: Atom, b: Atom): IR =
                   ApplyAggOp(Sum())((a.isNA || (a <= b)).invoke("toInt64", TInt64))
 
@@ -319,7 +337,6 @@ object LoweredTableReader extends Logging {
         val partOrigIndex = sortedPartData.map(_.getInt(6))
 
         val partitioner = new RVDPartitioner(
-          ctx.stateManager,
           keyType,
           sortedPartData.map { partData =>
             Interval(
@@ -358,7 +375,6 @@ object LoweredTableReader extends Logging {
         val partOrigIndex = sortedPartData.map(_.getInt(6))
 
         val partitioner = new RVDPartitioner(
-          ctx.stateManager,
           pkType,
           sortedPartData.map { partData =>
             Interval(
@@ -402,7 +418,7 @@ object LoweredTableReader extends Logging {
       ) => {
         val partOrigIndex = sortedPartData.map(_.getInt(6))
 
-        val partitioner = RVDPartitioner.unkeyed(ctx.stateManager, sortedPartData.length)
+        val partitioner = RVDPartitioner.unkeyed(sortedPartData.length)
 
         val tableStage = TableStage(
           globals,
@@ -480,7 +496,7 @@ abstract class TableReader {
     if (dropRows)
       TableStage(
         lowerGlobals(ctx, requestedType.globalType),
-        RVDPartitioner.empty(ctx, requestedType.keyType),
+        RVDPartitioner.empty(requestedType.keyType),
         TableStageDependency.none,
         MakeStream.empty(TStruct.empty),
         _ => MakeStream.empty(requestedType.rowType),
@@ -502,8 +518,7 @@ abstract class TableReader {
 
   def globalRequiredness(ctx: ExecuteContext, requestedType: TableType): VirtualTypeWithReq
 
-  def toJValue: JValue =
-    Extraction.decompose(this)(TableReader.formats)
+  def toJValue: JValue = Extraction.decompose(this)(TableReader.formats)
 
   def renderShort(): String
 
@@ -516,11 +531,13 @@ abstract class TableReader {
 }
 
 object TableNativeReader {
-  def read(fs: FS, path: String, options: Option[NativeReaderOptions]): TableNativeReader =
-    TableNativeReader(fs, TableNativeReaderParameters(path, options))
+  def read(fs: FS, rgs: ReferenceGenomeEnv, path: String, options: Option[NativeReaderOptions])
+    : TableNativeReader =
+    TableNativeReader(fs, rgs, TableNativeReaderParameters(path, options))
 
-  def apply(fs: FS, params: TableNativeReaderParameters): TableNativeReader = {
-    val spec = (RelationalSpec.read(fs, params.path): @unchecked) match {
+  def apply(fs: FS, rgs: ReferenceGenomeEnv, params: TableNativeReaderParameters)
+    : TableNativeReader = {
+    val spec = (RelationalSpec.read(fs, rgs, params.path): @unchecked) match {
       case ts: AbstractTableSpec => ts
       case _: AbstractMatrixTableSpec =>
         fatal(s"file is a MatrixTable, not a Table: '${params.path}'")
@@ -538,10 +555,10 @@ object TableNativeReader {
     new TableNativeReader(params, spec)
   }
 
-  def fromJValue(fs: FS, jv: JValue): TableNativeReader = {
-    implicit val formats: Formats = DefaultFormats + new NativeReaderOptionsSerializer()
+  def fromJValue(fs: FS, rgs: ReferenceGenomeEnv, jv: JValue): TableNativeReader = {
+    implicit val formats: Formats = DefaultFormats + new NativeReaderOptionsSerializer(rgs)
     val params = jv.extract[TableNativeReaderParameters]
-    TableNativeReader(fs, params)
+    TableNativeReader(fs, rgs, params)
   }
 }
 
@@ -807,7 +824,6 @@ case class PartitionNativeReader(spec: AbstractTypedCodecSpec, uidFieldName: Str
 }
 
 case class PartitionNativeIntervalReader(
-  sm: HailStateManager,
   tablePath: String,
   tableSpec: AbstractTableSpec,
   uidFieldName: String,
@@ -817,7 +833,7 @@ case class PartitionNativeIntervalReader(
   lazy val rowsSpec = tableSpec.rowsSpec
   lazy val spec = rowsSpec.typedCodecSpec
   lazy val indexSpec = tableSpec.rowsSpec.asInstanceOf[Indexed].indexSpec
-  lazy val partitioner = rowsSpec.partitioner(sm)
+  lazy val partitioner = rowsSpec.partitioner
 
   lazy val contextType: Type = RVDPartitioner.intervalIRRepresentation(partitioner.kType)
   require(partitioner.kType.size > 0)
@@ -1373,7 +1389,6 @@ case class PartitionZippedNativeReader(left: PartitionReader, right: PartitionRe
 }
 
 case class PartitionZippedNativeIntervalReader(
-  sm: HailStateManager,
   mtPath: String,
   mtSpec: AbstractMatrixTableSpec,
   uidFieldName: String,
@@ -1381,22 +1396,20 @@ case class PartitionZippedNativeIntervalReader(
   require(mtSpec.indexed)
 
   private[this] class PartitionEntriesNativeIntervalReader(
-    sm: HailStateManager,
     entriesPath: String,
     entriesSpec: AbstractTableSpec,
     uidFieldName: String,
     rowsTableSpec: AbstractTableSpec,
-  ) extends PartitionNativeIntervalReader(sm, entriesPath, entriesSpec, uidFieldName) {
-    override lazy val partitioner = rowsTableSpec.rowsSpec.partitioner(sm)
+  ) extends PartitionNativeIntervalReader(entriesPath, entriesSpec, uidFieldName) {
+    override lazy val partitioner = rowsTableSpec.rowsSpec.partitioner
   }
 
   // XXX: rows and entries paths are hardcoded, see MatrixTableSpec
   private lazy val rowsReader =
-    PartitionNativeIntervalReader(sm, mtPath + "/rows", mtSpec.rowsSpec, "__dummy")
+    PartitionNativeIntervalReader(mtPath + "/rows", mtSpec.rowsSpec, "__dummy")
 
   private lazy val entriesReader =
     new PartitionEntriesNativeIntervalReader(
-      sm,
       mtPath + "/entries",
       mtSpec.entriesSpec,
       uidFieldName,
@@ -1672,7 +1685,11 @@ class TableNativeReader(
 
   override def concreteRowRequiredness(ctx: ExecuteContext, requestedType: TableType)
     : VirtualTypeWithReq =
-    VirtualTypeWithReq(tcoerce[PStruct](spec.rowsComponent.rvdSpec(ctx.fs, params.path)
+    VirtualTypeWithReq(tcoerce[PStruct](spec.rowsComponent.rvdSpec(
+      ctx.fs,
+      ctx.references,
+      params.path,
+    )
       .typedCodecSpec.encodedType.decodedPType(requestedType.rowType)))
 
   override protected def uidRequiredness: VirtualTypeWithReq =
@@ -1680,7 +1697,11 @@ class TableNativeReader(
 
   override def globalRequiredness(ctx: ExecuteContext, requestedType: TableType)
     : VirtualTypeWithReq =
-    VirtualTypeWithReq(tcoerce[PStruct](spec.globalsComponent.rvdSpec(ctx.fs, params.path)
+    VirtualTypeWithReq(tcoerce[PStruct](spec.globalsComponent.rvdSpec(
+      ctx.fs,
+      ctx.references,
+      params.path,
+    )
       .typedCodecSpec.encodedType.decodedPType(requestedType.globalType)))
 
   override def toJValue: JValue = {
@@ -1719,11 +1740,10 @@ class TableNativeReader(
   override def lower(ctx: ExecuteContext, requestedType: TableType): TableStage = {
     val globals = lowerGlobals(ctx, requestedType.globalType)
     val rowsSpec = spec.rowsSpec
-    val specPart = rowsSpec.partitioner(ctx.stateManager)
+    val specPart = rowsSpec.partitioner
     val partitioner = if (filterIntervals)
       params.options.map(opts =>
         RVDPartitioner.union(
-          ctx.stateManager,
           specPart.kType,
           opts.intervals,
           specPart.kType.size - 1,
@@ -1731,7 +1751,7 @@ class TableNativeReader(
       )
     else
       params.options.map(opts =>
-        new RVDPartitioner(ctx.stateManager, specPart.kType, opts.intervals)
+        new RVDPartitioner(specPart.kType, opts.intervals)
       )
 
     // If the data on disk already has a uidFieldName field, we should read it
@@ -1796,11 +1816,11 @@ case class TableNativeZippedReader(
     requestedType.filter(f => rightFieldSet.contains(f.name))._1
 
   def leftPType(ctx: ExecuteContext, leftRType: TStruct): PStruct =
-    tcoerce[PStruct](specLeft.rowsComponent.rvdSpec(ctx.fs, pathLeft)
+    tcoerce[PStruct](specLeft.rowsComponent.rvdSpec(ctx.fs, ctx.references, pathLeft)
       .typedCodecSpec.encodedType.decodedPType(leftRType))
 
   def rightPType(ctx: ExecuteContext, rightRType: TStruct): PStruct =
-    tcoerce[PStruct](specRight.rowsComponent.rvdSpec(ctx.fs, pathRight)
+    tcoerce[PStruct](specRight.rowsComponent.rvdSpec(ctx.fs, ctx.references, pathRight)
       .typedCodecSpec.encodedType.decodedPType(rightRType))
 
   override def concreteRowRequiredness(ctx: ExecuteContext, requestedType: TableType)
@@ -1816,7 +1836,7 @@ case class TableNativeZippedReader(
 
   override def globalRequiredness(ctx: ExecuteContext, requestedType: TableType)
     : VirtualTypeWithReq =
-    VirtualTypeWithReq(specLeft.globalsComponent.rvdSpec(ctx.fs, pathLeft)
+    VirtualTypeWithReq(specLeft.globalsComponent.rvdSpec(ctx.fs, ctx.references, pathLeft)
       .typedCodecSpec.encodedType.decodedPType(requestedType.globalType))
 
   def fieldInserter(ctx: ExecuteContext, pLeft: PStruct, pRight: PStruct)
@@ -1856,18 +1876,17 @@ case class TableNativeZippedReader(
   override def lower(ctx: ExecuteContext, requestedType: TableType): TableStage = {
     val globals = lowerGlobals(ctx, requestedType.globalType)
     val rowsSpec = specLeft.rowsSpec
-    val specPart = rowsSpec.partitioner(ctx.stateManager)
+    val specPart = rowsSpec.partitioner
     val partitioner = if (filterIntervals)
       options.map(opts =>
         RVDPartitioner.union(
-          ctx.stateManager,
           specPart.kType,
           opts.intervals,
           specPart.kType.size - 1,
         )
       )
     else
-      options.map(opts => new RVDPartitioner(ctx.stateManager, specPart.kType, opts.intervals))
+      options.map(opts => new RVDPartitioner(specPart.kType, opts.intervals))
 
     AbstractRVDSpec.readZippedLowered(
       ctx,
@@ -1904,8 +1923,8 @@ object TableFromBlockMatrixNativeReader {
       TableFromBlockMatrixNativeReaderParameters(path, nPartitions, maximumCacheMemoryInBytes),
     )
 
-  def fromJValue(fs: FS, jv: JValue): TableFromBlockMatrixNativeReader = {
-    implicit val formats: Formats = TableReader.formats
+  def fromJValue(fs: FS, rgs: ReferenceGenomeEnv, jv: JValue): TableFromBlockMatrixNativeReader = {
+    implicit val formats: Formats = TableReader.formats(rgs)
     val params = jv.extract[TableFromBlockMatrixNativeReaderParameters]
     TableFromBlockMatrixNativeReader(fs, params)
   }
@@ -1970,7 +1989,7 @@ case class TableFromBlockMatrixNativeReader(
     val partitionBounds = partitionRanges.map { r =>
       Interval(RowSeq(r.start), RowSeq(r.end), true, false)
     }
-    val partitioner = new RVDPartitioner(ctx.stateManager, fullType.keyType, partitionBounds)
+    val partitioner = new RVDPartitioner(fullType.keyType, partitionBounds)
 
     val rowTyp = PType.canonical(requestedType.rowType, required = true).asInstanceOf[PStruct]
     val rvd =
@@ -1991,8 +2010,9 @@ case class TableFromBlockMatrixNativeReader(
 }
 
 object TableRead {
-  def native(fs: FS, path: String, uidField: Boolean = false): TableRead = {
-    val tr = TableNativeReader(fs, TableNativeReaderParameters(path, None))
+  def native(fs: FS, rgs: ReferenceGenomeEnv, path: String, uidField: Boolean = false)
+    : TableRead = {
+    val tr = TableNativeReader(fs, rgs, TableNativeReaderParameters(path, None))
     val requestedType = if (uidField)
       tr.fullType
     else
@@ -2003,7 +2023,8 @@ object TableRead {
   }
 }
 
-case class TableRead(typ: TableType, dropRows: Boolean, tr: TableReader) extends TableIR {
+case class TableRead(typ: TableType, dropRows: Boolean, tr: TableReader)
+    extends TableIR(new Tag(Tag.TableRead)) {
   try
     assert(PruneDeadFields.isSupertype(typ, tr.fullType))
   catch {
@@ -2021,7 +2042,8 @@ case class TableRead(typ: TableType, dropRows: Boolean, tr: TableReader) extends
   }
 }
 
-case class TableParallelize(rowsAndGlobal: IR, nPartitions: Option[Int] = None) extends TableIR {
+case class TableParallelize(rowsAndGlobal: IR, nPartitions: Option[Int] = None)
+    extends TableIR(new Tag(Tag.TableParallelize)) {
   val childrenSeq: IndexedSeq[BaseIR] = FastSeq(rowsAndGlobal)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableParallelize = {
@@ -2057,7 +2079,7 @@ case class TableKeyBy(
   keys: IndexedSeq[String],
   isSorted: Boolean = false,
   nPartitions: Option[Int] = None,
-) extends TableIR with PreservesRows {
+) extends TableIR(new Tag(Tag.TableKeyBy)) with PreservesRows {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   lazy val typ: TableType = child.typ.copy(key = keys)
@@ -2099,7 +2121,7 @@ case class TableGen(
   body: IR,
   partitioner: RVDPartitioner,
   errorId: Int = ErrorIDs.NO_ERROR,
-) extends TableIR {
+) extends TableIR(new Tag(Tag.TableGen)) {
   private def globalType =
     TypeCheck.coerce[TStruct]("globals", globals.typ)
 
@@ -2120,7 +2142,7 @@ case class TableGen(
     FastSeq(contexts, globals, body)
 }
 
-case class TableRange(n: Int, nPartitions: Int) extends TableIR {
+case class TableRange(n: Int, nPartitions: Int) extends TableIR(new Tag(Tag.TableRange)) {
   require(n >= 0)
   require(nPartitions > 0)
   private val nPartitionsAdj = math.max(math.min(n, nPartitions), 1)
@@ -2140,7 +2162,8 @@ case class TableRange(n: Int, nPartitions: Int) extends TableIR {
   )
 }
 
-case class TableFilter(child: TableIR, pred: IR) extends TableIR with PreservesOrRemovesRows {
+case class TableFilter(child: TableIR, pred: IR)
+    extends TableIR(new Tag(Tag.TableFilter)) with PreservesOrRemovesRows {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child, pred)
 
   override def typ: TableType = child.typ
@@ -2153,7 +2176,7 @@ case class TableFilter(child: TableIR, pred: IR) extends TableIR with PreservesO
   override def preservesRowsOrColsFrom: BaseIR = child
 }
 
-case class TableHead(child: TableIR, n: Long) extends TableIR {
+case class TableHead(child: TableIR, n: Long) extends TableIR(new Tag(Tag.TableHead)) {
   require(n >= 0, fatal(s"TableHead: n must be non-negative! Found '$n'."))
   lazy val childrenSeq: IndexedSeq[BaseIR] = FastSeq(child)
   override def typ: TableType = child.typ
@@ -2164,7 +2187,7 @@ case class TableHead(child: TableIR, n: Long) extends TableIR {
   }
 }
 
-case class TableTail(child: TableIR, n: Long) extends TableIR {
+case class TableTail(child: TableIR, n: Long) extends TableIR(new Tag(Tag.TableTail)) {
   require(n >= 0, fatal(s"TableTail: n must be non-negative! Found '$n'."))
   lazy val childrenSeq: IndexedSeq[BaseIR] = FastSeq(child)
   override def typ: TableType = child.typ
@@ -2182,7 +2205,7 @@ object RepartitionStrategy {
 }
 
 case class TableRepartition(child: TableIR, n: Int, strategy: Int)
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.TableRepartition)) with PreservesRows {
   override def typ: TableType = child.typ
 
   lazy val childrenSeq: IndexedSeq[BaseIR] = FastSeq(child)
@@ -2214,7 +2237,7 @@ object TableJoin {
   * distinct keys with the same join key.
   */
 case class TableJoin(left: TableIR, right: TableIR, joinType: String, joinKey: Int)
-    extends TableIR {
+    extends TableIR(new Tag(Tag.TableJoin)) {
 
   require(joinKey >= 0)
 
@@ -2266,7 +2289,7 @@ case class TableIntervalJoin(
   right: TableIR,
   root: String,
   product: Boolean,
-) extends TableIR with PreservesRows {
+) extends TableIR(new Tag(Tag.TableIntervalJoin)) with PreservesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(left, right)
 
   lazy val typ: TableType = {
@@ -2292,7 +2315,7 @@ case class TableMultiWayZipJoin(
   childrenSeq: IndexedSeq[TableIR],
   fieldName: String,
   globalName: String,
-) extends TableIR {
+) extends TableIR(new Tag(Tag.TableMultiWayZipJoin)) {
   require(childrenSeq.nonEmpty, "there must be at least one table as an argument")
 
   private def first = childrenSeq.head
@@ -2313,7 +2336,7 @@ case class TableMultiWayZipJoin(
 }
 
 case class TableLeftJoinRightDistinct(left: TableIR, right: TableIR, root: String)
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.TableLeftJoinRightDistinct)) with PreservesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(left, right)
 
   lazy val typ: TableType = left.typ.copy(
@@ -2342,7 +2365,7 @@ case class TableMapPartitions(
   body: IR,
   requestedKey: Int,
   allowedOverlap: Int,
-) extends TableIR {
+) extends TableIR(new Tag(Tag.TableMapPartitions)) {
   lazy val typ: TableType = child.typ.copy(
     rowType = body.typ.asInstanceOf[TStream].elementType.asInstanceOf[TStruct]
   )
@@ -2364,7 +2387,8 @@ case class TableMapPartitions(
 }
 
 // Must leave key fields unchanged.
-case class TableMapRows(child: TableIR, newRow: IR) extends TableIR with PreservesRows {
+case class TableMapRows(child: TableIR, newRow: IR)
+    extends TableIR(new Tag(Tag.TableMapRows)) with PreservesRows {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child, newRow)
 
   lazy val typ: TableType = child.typ.copy(rowType = newRow.typ.asInstanceOf[TStruct])
@@ -2377,7 +2401,8 @@ case class TableMapRows(child: TableIR, newRow: IR) extends TableIR with Preserv
   override def preservesRowsOrColsFrom: BaseIR = child
 }
 
-case class TableMapGlobals(child: TableIR, newGlobals: IR) extends TableIR with PreservesRows {
+case class TableMapGlobals(child: TableIR, newGlobals: IR)
+    extends TableIR(new Tag(Tag.TableMapGlobals)) with PreservesRows {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child, newGlobals)
 
   lazy val typ: TableType =
@@ -2391,7 +2416,8 @@ case class TableMapGlobals(child: TableIR, newGlobals: IR) extends TableIR with 
   override def preservesRowsOrColsFrom: BaseIR = child
 }
 
-case class TableExplode(child: TableIR, path: IndexedSeq[String]) extends TableIR {
+case class TableExplode(child: TableIR, path: IndexedSeq[String])
+    extends TableIR(new Tag(Tag.TableExplode)) {
   assert(path.nonEmpty)
 
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
@@ -2411,7 +2437,7 @@ case class TableExplode(child: TableIR, path: IndexedSeq[String]) extends TableI
   }
 }
 
-case class TableUnion(childrenSeq: IndexedSeq[TableIR]) extends TableIR {
+case class TableUnion(childrenSeq: IndexedSeq[TableIR]) extends TableIR(new Tag(Tag.TableUnion)) {
   assert(childrenSeq.nonEmpty)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableUnion =
@@ -2420,7 +2446,8 @@ case class TableUnion(childrenSeq: IndexedSeq[TableIR]) extends TableIR {
   override def typ: TableType = childrenSeq(0).typ
 }
 
-case class MatrixRowsTable(child: MatrixIR) extends TableIR with PreservesRows {
+case class MatrixRowsTable(child: MatrixIR)
+    extends TableIR(new Tag(Tag.MatrixRowsTable)) with PreservesRows {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): MatrixRowsTable = {
@@ -2433,7 +2460,7 @@ case class MatrixRowsTable(child: MatrixIR) extends TableIR with PreservesRows {
   override def preservesRowsOrColsFrom: BaseIR = child
 }
 
-case class MatrixColsTable(child: MatrixIR) extends TableIR {
+case class MatrixColsTable(child: MatrixIR) extends TableIR(new Tag(Tag.MatrixColsTable)) {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): MatrixColsTable = {
@@ -2444,7 +2471,7 @@ case class MatrixColsTable(child: MatrixIR) extends TableIR {
   override def typ: TableType = child.typ.colsTableType
 }
 
-case class MatrixEntriesTable(child: MatrixIR) extends TableIR {
+case class MatrixEntriesTable(child: MatrixIR) extends TableIR(new Tag(Tag.MatrixEntriesTable)) {
   val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR])
@@ -2456,7 +2483,8 @@ case class MatrixEntriesTable(child: MatrixIR) extends TableIR {
   override def typ: TableType = child.typ.entriesTableType
 }
 
-case class TableDistinct(child: TableIR) extends TableIR with PreservesOrRemovesRows {
+case class TableDistinct(child: TableIR)
+    extends TableIR(new Tag(Tag.TableDistinct)) with PreservesOrRemovesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableDistinct = {
@@ -2475,7 +2503,7 @@ case class TableKeyByAndAggregate(
   newKey: IR,
   nPartitions: Option[Int] = None,
   bufferSize: Int,
-) extends TableIR with PreservesOrRemovesRows {
+) extends TableIR(new Tag(Tag.TableKeyByAndAggregate)) with PreservesOrRemovesRows {
   assert(bufferSize > 0)
 
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child, expr, newKey)
@@ -2501,7 +2529,7 @@ case class TableKeyByAndAggregate(
 
 // follows key_by non-empty key
 case class TableAggregateByKey(child: TableIR, expr: IR)
-    extends TableIR with PreservesOrRemovesRows {
+    extends TableIR(new Tag(Tag.TableAggregateByKey)) with PreservesOrRemovesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child, expr)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR])
@@ -2526,7 +2554,7 @@ object TableOrderBy {
 }
 
 case class TableOrderBy(child: TableIR, sortFields: IndexedSeq[SortField])
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.TableOrderBy)) with PreservesRows {
   lazy val definitelyDoesNotShuffle: Boolean =
     TableOrderBy.isAlreadyOrdered(sortFields, child.typ.key)
   // TableOrderBy expects an unkeyed child, so that we can better optimize by
@@ -2553,7 +2581,7 @@ case class CastMatrixToTable(
   child: MatrixIR,
   entriesFieldName: String,
   colsFieldName: String,
-) extends TableIR with PreservesRows {
+) extends TableIR(new Tag(Tag.CastMatrixToTable)) with PreservesRows {
 
   lazy val typ: TableType = child.typ.toTableType(entriesFieldName, colsFieldName)
 
@@ -2568,7 +2596,7 @@ case class CastMatrixToTable(
 }
 
 case class TableRename(child: TableIR, rowMap: Map[String, String], globalMap: Map[String, String])
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.TableRename)) with PreservesRows {
   def rowF(old: String): String = rowMap.getOrElse(old, old)
 
   lazy val typ: TableType = child.typ.copy(
@@ -2588,7 +2616,7 @@ case class TableRename(child: TableIR, rowMap: Map[String, String], globalMap: M
 }
 
 case class TableFilterIntervals(child: TableIR, intervals: IndexedSeq[Interval], keep: Boolean)
-    extends TableIR with PreservesOrRemovesRows {
+    extends TableIR(new Tag(Tag.TableFilterIntervals)) with PreservesOrRemovesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR = {
@@ -2602,7 +2630,7 @@ case class TableFilterIntervals(child: TableIR, intervals: IndexedSeq[Interval],
 }
 
 case class MatrixToTableApply(child: MatrixIR, function: MatrixToTableFunction)
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.MatrixToTableApply)) with PreservesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR = {
@@ -2617,7 +2645,7 @@ case class MatrixToTableApply(child: MatrixIR, function: MatrixToTableFunction)
 }
 
 case class TableToTableApply(child: TableIR, function: TableToTableFunction)
-    extends TableIR with PreservesRows {
+    extends TableIR(new Tag(Tag.TableToTableApply)) with PreservesRows {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR = {
@@ -2636,7 +2664,7 @@ case class BlockMatrixToTableApply(
   bm: BlockMatrixIR,
   aux: IR,
   function: BlockMatrixToTableFunction,
-) extends TableIR {
+) extends TableIR(new Tag(Tag.BlockMatrixToTableApply)) {
 
   override lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(bm, aux)
 
@@ -2650,7 +2678,8 @@ case class BlockMatrixToTableApply(
   override lazy val typ: TableType = function.typ(bm.typ, aux.typ)
 }
 
-case class BlockMatrixToTable(child: BlockMatrixIR) extends TableIR {
+case class BlockMatrixToTable(child: BlockMatrixIR)
+    extends TableIR(new Tag(Tag.BlockMatrixToTable)) {
   lazy val childrenSeq: IndexedSeq[BaseIR] = ArraySeq(child)
 
   override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR = {
@@ -2662,18 +2691,4 @@ case class BlockMatrixToTable(child: BlockMatrixIR) extends TableIR {
     val rvType = TStruct("i" -> TInt64, "j" -> TInt64, "entry" -> TFloat64)
     TableType(rvType, ArraySeq.empty, TStruct.empty)
   }
-}
-
-case class RelationalLetTable(name: Name, value: IR, body: TableIR)
-    extends TableIR with PreservesRows {
-  override def typ: TableType = body.typ
-
-  override def childrenSeq: IndexedSeq[BaseIR] = ArraySeq(value, body)
-
-  override protected def copyWithNewChildren(newChildren: IndexedSeq[BaseIR]): TableIR = {
-    val IndexedSeq(newValue: IR, newBody: TableIR) = newChildren
-    RelationalLetTable(name, newValue, newBody)
-  }
-
-  override def preservesRowsOrColsFrom: BaseIR = body
 }
