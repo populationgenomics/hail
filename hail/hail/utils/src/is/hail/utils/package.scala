@@ -1,10 +1,9 @@
 package is.hail
 
 import is.hail.collection.ByteArrayBuilder
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.utils.implicits.toRichBoolean
 
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 import scala.reflect.ClassTag
 import scala.util.control.ControlThrowable
@@ -21,6 +20,9 @@ import org.json4s.JsonAST.JString
 import org.json4s.jackson.JsonMethods
 
 package utils {
+
+  import scala.collection.Factory
+
   trait Truncatable {
     def truncate: String
     def strings: (String, String)
@@ -68,7 +70,7 @@ package utils {
     }
   }
 
-  class Lazy[A] private[utils] (f: => A) {
+  class Lazy[A] private[utils] (@transient f: => A) extends Serializable {
     private[this] var option: Option[A] = None
 
     def apply(): A =
@@ -85,6 +87,12 @@ package utils {
       synchronized {
         option.isDefined
       }
+
+    // for java serialisation
+    private def writeObject(out: java.io.ObjectOutputStream): Unit = {
+      force: Unit
+      out.defaultWriteObject()
+    }
   }
 }
 
@@ -120,16 +128,6 @@ package object utils extends ErrorHandling with Logging {
   val noOp: () => Unit = () => ()
 
   def triangle(n: Int): Int = (n * (n + 1)) / 2
-
-  def treeAggDepth(nPartitions: Int, branchingFactor: Int): Int = {
-    require(nPartitions >= 0)
-    require(branchingFactor > 0)
-
-    if (nPartitions == 0)
-      return 1
-
-    math.ceil(math.log(nPartitions.toDouble) / math.log(branchingFactor.toDouble)).toInt
-  }
 
   def simpleAssert(p: Boolean): Unit =
     if (!p) throw new AssertionError
@@ -519,25 +517,6 @@ package object utils extends ErrorHandling with Logging {
     val x = it.next()
     assert(!it.hasNext)
     x
-  }
-
-  // return partition of the ith item
-  def itemPartition(i: Int, n: Int, k: Int): Int = {
-    assert(n >= 0)
-    assert(k > 0)
-    assert(i >= 0 && i < n)
-    val minItemsPerPartition = n / k
-    val r = n % k
-    if (r == 0)
-      i / minItemsPerPartition
-    else {
-      val maxItemsPerPartition = minItemsPerPartition + 1
-      val crossover = maxItemsPerPartition * r
-      if (i < crossover)
-        i / maxItemsPerPartition
-      else
-        r + ((i - crossover) / minItemsPerPartition)
-    }
   }
 
   def partition(n: Int, k: Int): IndexedSeq[Int] = {

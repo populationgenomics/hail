@@ -128,18 +128,31 @@ class InvariantSuite {
           ),
         )
       },
-      // — relational —
-      // nested RelationalLets bind the same name
-      {
-        val n = Name("rel")
-        RelationalLet(n, I32(1), RelationalLet(n, I32(2), RelationalRef(n, TInt32)))
-      },
+      // — renamed and kept binders share a name, neither in the other's scope —
+      // TableMapRows binds 'row', a StreamMap beside it re-binds it
+      MakeTuple.ordered(FastSeq(
+        TableCount(TableRange(0, 1).mapRows((_, row) => row)),
+        ToArray(StreamMap(rangeIR(5), TableIR.rowName, Ref(TableIR.rowName, TInt32))),
+      )),
+      // StreamMap binds 'row', TableMapGlobals below it re-binds it in its fresh query scope
+      StreamMap(
+        rangeIR(5),
+        TableIR.rowName,
+        TableRange(0, 1).aggregate((_, _) => ApplyAggOp(Count())()),
+      ),
     )
 
   @ParameterizedTest def testUniquelyNamed(ir: BaseIR)(implicit ctx: ExecuteContext): Unit =
     assertThrows(
       classOf[UnsatisfiedInvariantError],
       () => UniquelyNamed.verify(ctx, ir),
+    )
+
+  @Test def testUniquelyNamedKeptNamesMayRepeat(implicit ctx: ExecuteContext): Unit =
+    // TableMapRows and TableMapGlobals both bind 'global' and 'row'
+    UniquelyNamed.verify(
+      ctx,
+      TableRange(0, 1).mapRows((_, row) => row).aggregate((_, _) => ApplyAggOp(Count())()),
     )
 
   @Test def testNoSharedNodes(implicit ctx: ExecuteContext): Unit = {

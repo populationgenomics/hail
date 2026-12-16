@@ -81,15 +81,17 @@ PERMISSION_ENDPOINTS: dict[str, list[tuple[str, str, str]]] = {
     'read_system_roles': [
         ('auth', 'GET', '/api/v1alpha/system_roles/all'),
     ],
-    # Batch service — AuthServiceAuthenticator, 10s TTL cache
-    'create_billing_projects': [
-        ('batch', 'POST', '/api/v1alpha/billing_projects/nonexistent-perm-test-project/create'),
-    ],
+    # Batch service — AuthServiceAuthenticator, 10s TTL cache. Most billing project routes are gated by billing
+    # roles (403) rather than system permissions (401); these are the ones still gated by system permissions.
     'delete_all_billing_projects': [
-        ('batch', 'POST', '/api/v1alpha/billing_projects/nonexistent-perm-test-project/close'),
+        ('batch', 'POST', '/api/v1alpha/billing_projects/nonexistent-perm-test-project/delete'),
     ],
-    'assign_users_to_all_billing_projects': [
-        ('batch', 'POST', '/api/v1alpha/billing_projects/nonexistent-perm-test-project/users/test/add'),
+    'update_all_billing_projects': [
+        ('batch', 'POST', '/api/v1alpha/billing_limits/nonexistent-perm-test-project/edit'),
+    ],
+    'create_quotes': [
+        # No body, so a permitted caller gets a 400 rather than creating a quote.
+        ('batch', 'POST', '/api/v1alpha/quotes/nonexistent-perm-test-quote'),
     ],
     # CI service — AuthServiceAuthenticator, 10s TTL cache
     'read_ci': [
@@ -98,6 +100,8 @@ PERMISSION_ENDPOINTS: dict[str, list[tuple[str, str, str]]] = {
     ],
     'manage_ci': [
         ('ci', 'POST', '/api/v1alpha/update'),
+        # Batch 0 never exists, so a permitted caller gets 404 and nothing happens.
+        ('ci', 'POST', '/api/v1alpha/batch_callback/0'),
     ],
     # Monitoring service — AuthServiceAuthenticator, 10s TTL cache
     'view_monitoring_dashboards': [
@@ -107,9 +111,9 @@ PERMISSION_ENDPOINTS: dict[str, list[tuple[str, str, str]]] = {
 
 # Permissions whose endpoints live on services that cache userinfo (need sleep after role change)
 _CROSS_SERVICE_PERMS = {
-    'create_billing_projects',
     'delete_all_billing_projects',
-    'assign_users_to_all_billing_projects',
+    'update_all_billing_projects',
+    'create_quotes',
     'read_ci',
     'manage_ci',
     'view_monitoring_dashboards',
@@ -120,9 +124,9 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
     'sysadmin-readonly': {'read_users', 'read_system_roles', 'read_ci', 'view_monitoring_dashboards'},
     'billing_manager': {
         'read_users',
-        'create_billing_projects',
         'delete_all_billing_projects',
-        'assign_users_to_all_billing_projects',
+        'update_all_billing_projects',
+        'create_quotes',
     },
     'developer': {'read_ci', 'manage_ci'},
     'sysadmin': {
@@ -154,6 +158,12 @@ _ENDPOINT_KWARGS: dict[tuple[str, str, str], dict] = {
     ('auth', 'PATCH', '/api/v1alpha/system_roles/nonexistent-permission-test-user'): {
         'json': {'role_addition': 'developer'}
     },
+    ('batch', 'POST', '/api/v1alpha/billing_limits/nonexistent-perm-test-project/edit'): {'json': {'limit': 10}},
+}
+
+# Exact status expected when permission is granted, for endpoints where "not 401" would hide a failure
+_GRANTED_STATUS: dict[tuple[str, str, str], int] = {
+    ('ci', 'POST', '/api/v1alpha/batch_callback/0'): 404,
 }
 
 
@@ -171,6 +181,9 @@ def _assert_denied(session, service: str, method: str, path: str):
 def _assert_granted(session, service: str, method: str, path: str):
     r = _request(session, service, method, path)
     assert r.status_code != 401, f"{method} {service}{path}: expected not-401 (permission granted), got {r.status_code}"
+    expected = _GRANTED_STATUS.get((service, method, path))
+    if expected is not None:
+        assert r.status_code == expected, f"{method} {service}{path}: expected {expected}, got {r.status_code}"
 
 
 # ---------------------------------------------------------------------------

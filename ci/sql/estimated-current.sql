@@ -58,3 +58,25 @@ CREATE TABLE retried_tests (
   INDEX retried_tests_pr_number (pr_number),
   INDEX retried_tests_job_name (job_name)
 ) ENGINE = InnoDB;
+
+CREATE TABLE ci_events (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  time TIMESTAMP(3) NOT NULL DEFAULT (UTC_TIMESTAMP(3)),
+  event VARCHAR(64) NOT NULL,
+  target_branch VARCHAR(255),
+  pr_number INT,
+  username VARCHAR(255),
+  batch_id BIGINT,
+  source_sha VARCHAR(40),
+  target_sha VARCHAR(40),
+  previous_sha VARCHAR(40),
+  namespace VARCHAR(255),
+  service VARCHAR(255),
+  merge_uuid VARCHAR(64),
+  message TEXT,
+  PRIMARY KEY (id),
+  INDEX ci_events_branch (target_branch, id),
+  INDEX ci_events_branch_pr (target_branch, pr_number, id),
+  INDEX ci_events_event (event, id),
+  INDEX ci_events_time (time)
+) ENGINE = InnoDB;

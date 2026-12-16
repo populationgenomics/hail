@@ -8,9 +8,10 @@ import is.hail.expr.ir.{BaseIR, CompileCache, Compiled}
 import is.hail.expr.ir.LoweredTableReader.LoweredTableReaderCoercer
 import is.hail.expr.ir.lowering.IrMetadata
 import is.hail.io.fs.FS
+import is.hail.io.reference.RgAttachments
 import is.hail.linalg.BlockMatrix
 import is.hail.utils._
-import is.hail.variant.ReferenceGenome
+import is.hail.variant.ReferenceGenomeEnv
 
 import scala.collection.mutable
 
@@ -59,7 +60,8 @@ object ExecuteContext {
     tmpdir: String,
     localTmpdir: String,
     backend: Backend,
-    references: Map[String, ReferenceGenome],
+    references: ReferenceGenomeEnv,
+    attachments: RgAttachments,
     fs: FS,
     tempFileManager: TempFileManager,
     theHailClassLoader: HailClassLoader,
@@ -74,22 +76,27 @@ object ExecuteContext {
   ): T = {
     RegionPool.scoped { pool =>
       pool.scopedRegion { region =>
-        using(new ExecuteContext(
-          tmpdir,
-          localTmpdir,
-          backend,
-          references,
-          fs,
-          region,
-          tempFileManager,
-          theHailClassLoader,
-          flags,
-          irMetadata,
-          blockMatrixCache,
-          compileCache,
-          irCache,
-          coercerCache,
-        ))(f(_))
+        using(new LocalTaskContext(0, 0)) { taskContext =>
+          using(new ExecuteContext(
+            tmpdir,
+            localTmpdir,
+            backend,
+            references,
+            attachments,
+            fs,
+            region,
+            tempFileManager,
+            theHailClassLoader,
+            flags,
+            irMetadata,
+            blockMatrixCache,
+            compileCache,
+            irCache,
+            coercerCache,
+            taskContext,
+            mutable.HashMap.empty,
+          ))(f(_))
+        }
       }
     }
   }
@@ -109,7 +116,8 @@ class ExecuteContext(
   val tmpdir: String,
   val localTmpdir: String,
   val backend: Backend,
-  val references: Map[String, ReferenceGenome],
+  val references: ReferenceGenomeEnv,
+  val attachments: RgAttachments,
   val fs: FS,
   val r: Region,
   val tempFileManager: TempFileManager,
@@ -120,6 +128,8 @@ class ExecuteContext(
   val CompileCache: CompileCache,
   val PersistedIrCache: mutable.Map[Int, BaseIR],
   val PersistedCoercerCache: mutable.Map[Any, LoweredTableReaderCoercer],
+  val taskContext: HailTaskContext,
+  val memo: mutable.Map[Any, Any],
 ) extends Closeable {
 
   val rngNonce: Long =
@@ -133,13 +143,8 @@ class ExecuteContext(
         )
     }
 
-  val stateManager = HailStateManager(references)
-
-  lazy val fsBc: BroadcastValue[FS] = backend.broadcast(fs)
-
-  val memo: mutable.Map[Any, Any] = new mutable.HashMap[Any, Any]()
-
-  val taskContext: HailTaskContext = new LocalTaskContext(0, 0)
+  def fsBc: BroadcastValue[FS] =
+    backend.broadcast(fs)
 
   def scopedExecution[T](f: Compiled[T])(implicit E: Enclosing): T =
     using(new LocalTaskContext(0, 0)) { tc =>
@@ -159,16 +164,15 @@ class ExecuteContext(
 
   def shouldLogIR(): Boolean = !shouldNotLogIR()
 
-  override def close(): Unit = {
+  override def close(): Unit =
     tempFileManager.close()
-    taskContext.close()
-  }
 
   def local[A](
     tmpdir: String = this.tmpdir,
     localTmpdir: String = this.localTmpdir,
     backend: Backend = this.backend,
-    references: Map[String, ReferenceGenome] = this.references,
+    references: ReferenceGenomeEnv = this.references,
+    attachments: RgAttachments = this.attachments,
     fs: FS = this.fs,
     r: Region = this.r,
     tempFileManager: TempFileManager = NonOwningTempFileManager(this.tempFileManager),
@@ -179,6 +183,8 @@ class ExecuteContext(
     codeCache: CompileCache = this.CompileCache,
     persistedIrCache: mutable.Map[Int, BaseIR] = this.PersistedIrCache,
     persistedCoercerCache: mutable.Map[Any, LoweredTableReaderCoercer] = this.PersistedCoercerCache,
+    taskContext: HailTaskContext = this.taskContext,
+    memo: mutable.Map[Any, Any] = this.memo,
   )(
     f: ExecuteContext => A
   ): A =
@@ -187,6 +193,7 @@ class ExecuteContext(
       localTmpdir,
       backend,
       references,
+      attachments,
       fs,
       r,
       tempFileManager,
@@ -197,5 +204,7 @@ class ExecuteContext(
       codeCache,
       persistedIrCache,
       persistedCoercerCache,
+      taskContext,
+      memo,
     ))(f)
 }

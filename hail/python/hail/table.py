@@ -66,6 +66,7 @@ from hail.utils.misc import (
     get_nice_attr_error,
     get_nice_field_error,
     get_select_exprs,
+    is_committed,
     plural,
     process_joins,
     storage_level,
@@ -534,7 +535,7 @@ class Table(BaseTable):
     @typecheck_method(caller=str, s=expr_struct())
     def _select_globals(self, caller, s) -> 'Table':
         base, cleanup = self._process_joins(s)
-        analyze(caller, s, self._global_indices)
+        analyze(caller, s, self._global_indices, {self._row_axis})
         return cleanup(Table(ir.TableMapGlobals(base._tir, s._ir)))
 
     @classmethod
@@ -687,7 +688,7 @@ class Table(BaseTable):
             A distributed Hail table created from the local collection of rows.
 
         """
-        if schema and partial_type:
+        if schema is not None and partial_type is not None:
             raise ValueError("define either schema or partial type, not both.")
 
         dtype = schema
@@ -959,9 +960,11 @@ class Table(BaseTable):
         ...     release_date='2023-01-01'
         ... )
 
-        Note
-        ----
-        This method does not support aggregation.
+        Aggregate over rows to compute a global field:
+
+        >>> ht = ht.annotate_globals(n_rows=hl.agg.count())
+        >>> hl.eval(ht.n_rows)
+        1
 
         Parameters
         ----------
@@ -974,7 +977,7 @@ class Table(BaseTable):
             Table with new global field(s).
         """
         caller = 'Table.annotate_globals'
-        check_annotate_exprs(caller, named_exprs, self._global_indices, set())
+        check_annotate_exprs(caller, named_exprs, self._global_indices, {self._row_axis})
         return self._select_globals('Table.annotate_globals', self.globals.annotate(**named_exprs))
 
     def select_globals(self, *exprs, **named_exprs) -> 'Table':
@@ -1034,10 +1037,6 @@ class Table(BaseTable):
         ----
 
         See :meth:`.Table.select` for more information about using ``select`` methods.
-
-        Note
-        ----
-        This method does not support aggregation.
 
         Parameters
         ----------
@@ -1109,7 +1108,7 @@ class Table(BaseTable):
 
         """
         caller = 'Table.transmute_globals'
-        check_annotate_exprs(caller, named_exprs, self._global_indices, set())
+        check_annotate_exprs(caller, named_exprs, self._global_indices, {self._row_axis})
         fields_referenced = extract_refs_by_indices(named_exprs.values(), self._global_indices) - set(
             named_exprs.keys()
         )
@@ -1901,16 +1900,9 @@ class Table(BaseTable):
         any
             Aggregated value dependent on `expr`.
         """
-        expr = to_expr(expr)
-        base, _ = self._process_joins(expr)
-        analyze('Table.aggregate', expr, self._global_indices, {self._row_axis})
-
-        agg_ir = ir.TableAggregate(base._tir, expr._ir)
-
-        if _localize:
-            return Env.backend().execute(hl.ir.MakeTuple([agg_ir]))[0]
-
-        return construct_expr(agg_ir, expr.dtype)
+        globals_table = self._select_globals('Table.aggregate', hl.struct(__result=to_expr(expr)))
+        agg_expr = globals_table.index_globals()['__result']
+        return hl.eval(agg_expr) if _localize else agg_expr
 
     @typecheck_method(
         output=str,
@@ -1962,7 +1954,7 @@ class Table(BaseTable):
         """
         hl.current_backend().validate_file(output)
 
-        if not _read_if_exists or not hl.hadoop_exists(f'{output}/_SUCCESS'):
+        if not _read_if_exists or not is_committed(output):
             self.write(output=output, overwrite=overwrite, _codec_spec=_codec_spec)
             _assert_type = self._type
             _load_refs = False
@@ -4001,21 +3993,16 @@ class Table(BaseTable):
                 "  all table fields found in one of 'row_key', 'col_key', 'row_fields', 'col_fields'"
             )
 
-        col_data = hl.rbind(
-            hl.array(
-                ht.aggregate(
-                    hl.agg.group_by(ht.row.select(*col_key), hl.agg.take(ht.row.select(*col_fields), 1)[0]),
-                    _localize=False,
-                )
-            ),
-            lambda data: hl.struct(
-                data=data, key_to_index=hl.dict(hl.range(0, hl.len(data)).map(lambda i: (data[i][0], i)))
-            ),
-        )
-
         col_data_uid = Env.get_uid()
+        ht = ht.annotate_globals(**{
+            col_data_uid: hl.rbind(
+                hl.array(hl.agg.group_by(ht.row.select(*col_key), hl.agg.take(ht.row.select(*col_fields), 1)[0])),
+                lambda data: hl.struct(
+                    data=data, key_to_index=hl.dict(hl.range(0, hl.len(data)).map(lambda i: (data[i][0], i)))
+                ),
+            )
+        })
         ht = ht.drop(*col_fields)
-        ht = ht.annotate_globals(**{col_data_uid: col_data})
 
         entries_uid = Env.get_uid()
         ht = (

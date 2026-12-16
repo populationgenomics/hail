@@ -7,7 +7,6 @@ import is.hail.annotations.{Region, RowSeq, SafeRow, ScalaToRegionValue}
 import is.hail.asm4s._
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.ir.{Memoized => M}
 import is.hail.expr.ir.agg.{CollectStateSig, PhysicalAggSig, TypedStateSig}
@@ -23,6 +22,8 @@ import is.hail.types.physical.stypes.interfaces.{NoBoxLongIterator, SStreamValue
 import is.hail.types.virtual._
 import is.hail.utils._
 import is.hail.variant.Call2
+
+import scala.collection.immutable.ArraySeq
 
 import org.junit.jupiter.api.Test
 
@@ -100,7 +101,7 @@ class EmitStreamSuite {
       if (arg == null)
         f(r, 0L, true)
       else
-        f(r, ScalaToRegionValue(ctx.stateManager, r, inputType, arg), false)
+        f(r, ScalaToRegionValue(r, inputType, arg), false)
     }
   }
 
@@ -131,7 +132,7 @@ class EmitStreamSuite {
             eos = true
             0L
           } else
-            ScalaToRegionValue(ctx.stateManager, _eltRegion, elementType, it.next())
+            ScalaToRegionValue(_eltRegion, elementType, it.next())
         override def close(): Unit = ()
       }
       assert(it != null, "null iterators not supported")
@@ -937,13 +938,15 @@ class EmitStreamSuite {
 
     ctx.r.pool.scopedSmallRegion { r =>
       val input = t.unstagedStoreJavaObject(
-        ctx.stateManager,
         RowSeq(null, IndexedSeq(1d, 2d), IndexedSeq(3d, 4d)),
         r,
       )
 
       assert(
-        SafeRow.read(pt, f(ctx.theHailClassLoader, ctx.fs, ctx.taskContext, r)(r, input)) == RowSeq(
+        SafeRow.read(
+          pt,
+          f(ctx.theHailClassLoader, ctx.fs, ctx.taskContext, r)(r, input),
+        ) == RowSeq(
           null
         )
       )
@@ -1203,6 +1206,40 @@ class EmitStreamSuite {
         StreamRange(0, invoke("length", TInt32, GetField(struct, "foo2")), 1, false)
       })
     }
+  }
+
+  /* The inner element is computed lazily (the ToArray in the outer map of the inner stream), so it
+   * is allocated only when the consumer evaluates it, after StreamFlatMap has produced it.
+   * StreamZipJoin holds each input's current element while pulling the next one, so the last
+   * element of each inner stream is read after StreamFlatMap has moved on to the next outer
+   * element. The takeWhile evaluates each element as it is produced, allocating in the inner
+   * element region the way a partition reader does, so memory freed too early is overwritten. */
+  @Test def testStreamFlatMapLazyInnerElementOutlivesInnerStream(implicit ctx: ExecuteContext)
+    : Unit = {
+    val nCols = 5
+    val parts = FastSeq(FastSeq(0, 1, 2), FastSeq(3, 4, 5))
+
+    def input: IR =
+      flatMapIR(ToStream(Literal(TArray(TArray(TInt32)), parts), true)) { part =>
+        val produced = takeWhile(mapIR(ToStream(part, true)) { k =>
+          makestruct("k" -> k, "a" -> ToArray(mapIR(rangeIR(nCols))(j => k * 100 + j)))
+        })(_ => True())
+        mapIR(produced) { row =>
+          makestruct(
+            "k" -> GetField(row, "k"),
+            "a" -> ToArray(mapIR(ToStream(GetField(row, "a")))(x => x + 0)),
+          )
+        }
+      }
+
+    val joined = zipJoin2IR(FastSeq(input, input), FastSeq("k")) { (key, vals) =>
+      InsertFields(key, FastSeq("as" -> mapArray(vals)(GetField(_, "a"))))
+    }
+
+    val expected = parts.flatten.map { k =>
+      RowSeq(k, ArraySeq.fill(2)(ArraySeq.tabulate(nCols)(k * 100 + _)))
+    }
+    assert(evalStream(joined) == expected)
   }
 
   @Test def testGroupedFlatMapMemManagementMismatch(implicit ctx: ExecuteContext): Unit =

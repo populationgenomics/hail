@@ -1,5 +1,7 @@
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+import orjson
+
 from hailtop.batch_client.types import GetJobGroupResponseV1Alpha
 from hailtop.utils import ait_to_blocking, async_to_blocking
 
@@ -151,9 +153,9 @@ class JobGroup:
     def last_known_status(self) -> GetJobGroupResponseV1Alpha:
         return async_to_blocking(self._async_job_group.last_known_status())
 
-    def create_job_group(self, *, attributes=None, callback=None, cancel_after_n_failures=None) -> 'JobGroup':
+    def create_job_group(self, *, attributes=None, cancel_after_n_failures=None) -> 'JobGroup':
         async_job_group = self._async_job_group.create_job_group(
-            attributes=attributes, callback=callback, cancel_after_n_failures=cancel_after_n_failures
+            attributes=attributes, cancel_after_n_failures=cancel_after_n_failures
         )
         return JobGroup(async_job_group)
 
@@ -225,7 +227,7 @@ class JobGroup:
         return async_to_blocking(self._async_job_group.debug_info())
 
     def __str__(self):
-        return str(self._async_job_group)
+        return orjson.dumps(self.debug_info()).decode('utf-8')
 
 
 class Batch:
@@ -293,9 +295,9 @@ class Batch:
     def delete(self):
         async_to_blocking(self._async_batch.delete())
 
-    def create_job_group(self, *, attributes=None, callback=None, cancel_after_n_failures=None) -> JobGroup:
+    def create_job_group(self, *, attributes=None, cancel_after_n_failures=None) -> JobGroup:
         async_job_group = self._async_batch.create_job_group(
-            attributes=attributes, callback=callback, cancel_after_n_failures=cancel_after_n_failures
+            attributes=attributes, cancel_after_n_failures=cancel_after_n_failures
         )
         return JobGroup(async_job_group)
 
@@ -382,10 +384,17 @@ class BatchClient:
         headers: Optional[Dict[str, str]] = None,
         _token: Optional[str] = None,
         token_file: Optional[str] = None,
+        cloud_credentials_file: Optional[str] = None,
     ):
         self._async_client = async_to_blocking(
             aioclient.BatchClient.create(
-                billing_project, deploy_config, session, headers=headers, _token=_token, token_file=token_file
+                billing_project,
+                deploy_config,
+                session,
+                headers=headers,
+                _token=_token,
+                token_file=token_file,
+                cloud_credentials_file=cloud_credentials_file,
             )
         )
 
@@ -418,9 +427,9 @@ class BatchClient:
         b = async_to_blocking(self._async_client.get_batch(id))
         return Batch(b)
 
-    def create_batch(self, attributes=None, callback=None, token=None, cancel_after_n_failures=None) -> 'Batch':
+    def create_batch(self, attributes=None, *, token=None, cancel_after_n_failures=None) -> 'Batch':
         batch = self._async_client.create_batch(
-            attributes=attributes, callback=callback, token=token, cancel_after_n_failures=cancel_after_n_failures
+            attributes=attributes, token=token, cancel_after_n_failures=cancel_after_n_failures
         )
         return Batch(batch)
 
@@ -430,26 +439,99 @@ class BatchClient:
     def list_billing_projects(self):
         return async_to_blocking(self._async_client.list_billing_projects())
 
-    def create_billing_project(self, project):
-        return async_to_blocking(self._async_client.create_billing_project(project))
+    def create_billing_project(
+        self, project, quote_name=None, *, limit=None, initial_users=None, description=None, comment=None
+    ):
+        return async_to_blocking(
+            self._async_client.create_billing_project(
+                project,
+                quote_name,
+                limit=limit,
+                initial_users=initial_users,
+                description=description,
+                comment=comment,
+            )
+        )
 
-    def add_user(self, user, project):
-        return async_to_blocking(self._async_client.add_user(user, project))
+    def add_user(self, user, project, comment=None):
+        return async_to_blocking(self._async_client.add_user(user, project, comment))
 
-    def remove_user(self, user, project):
-        return async_to_blocking(self._async_client.remove_user(user, project))
+    def remove_user(self, user, project, comment=None):
+        return async_to_blocking(self._async_client.remove_user(user, project, comment))
 
-    def close_billing_project(self, project):
-        return async_to_blocking(self._async_client.close_billing_project(project))
+    def close_billing_project(self, project, comment=None):
+        return async_to_blocking(self._async_client.close_billing_project(project, comment))
 
-    def reopen_billing_project(self, project):
-        return async_to_blocking(self._async_client.reopen_billing_project(project))
+    def reopen_billing_project(self, project, comment=None):
+        return async_to_blocking(self._async_client.reopen_billing_project(project, comment))
 
     def delete_billing_project(self, project):
         return async_to_blocking(self._async_client.delete_billing_project(project))
 
     def edit_billing_limit(self, project, limit):
         return async_to_blocking(self._async_client.edit_billing_limit(project, limit))
+
+    def patch_billing_project(self, project, comment=None, **kwargs):
+        return async_to_blocking(self._async_client.patch_billing_project(project, comment=comment, **kwargs))
+
+    def change_billing_project_quote(self, project, quote_name, *, acknowledge_history_move: bool, comment=None):
+        return async_to_blocking(
+            self._async_client.change_billing_project_quote(
+                project, quote_name, acknowledge_history_move=acknowledge_history_move, comment=comment
+            )
+        )
+
+    def get_billing_project_events(self, project):
+        return async_to_blocking(self._async_client.get_billing_project_events(project))
+
+    def list_quotes(self):
+        return async_to_blocking(self._async_client.list_quotes())
+
+    def create_quote(
+        self,
+        name,
+        cost_object,
+        authorized_amount,
+        pi_name=None,
+        pm_designee=None,
+        comment=None,
+        *,
+        description=None,
+        quote_number=None,
+    ):
+        return async_to_blocking(
+            self._async_client.create_quote(
+                name,
+                cost_object,
+                authorized_amount,
+                pi_name,
+                pm_designee,
+                comment,
+                description=description,
+                quote_number=quote_number,
+            )
+        )
+
+    def get_quote(self, name):
+        return async_to_blocking(self._async_client.get_quote(name))
+
+    def edit_quote(self, name, comment=None, **kwargs):
+        return async_to_blocking(self._async_client.edit_quote(name, comment=comment, **kwargs))
+
+    def add_quote_manager(self, name, user, role='manager', comment=None):
+        return async_to_blocking(self._async_client.add_quote_manager(name, user, role, comment))
+
+    def remove_quote_manager(self, name, user, comment=None):
+        return async_to_blocking(self._async_client.remove_quote_manager(name, user, comment))
+
+    def get_quote_events(self, name):
+        return async_to_blocking(self._async_client.get_quote_events(name))
+
+    def close_quote(self, name, comment=None):
+        return async_to_blocking(self._async_client.close_quote(name, comment))
+
+    def reopen_quote(self, name, comment=None):
+        return async_to_blocking(self._async_client.reopen_quote(name, comment))
 
     def supported_regions(self) -> List[str]:
         return async_to_blocking(self._async_client.supported_regions())

@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -48,7 +48,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -79,7 +79,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -111,7 +111,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install pyyaml
         run: pip install pyyaml
@@ -138,7 +138,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -186,7 +186,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -231,7 +231,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 
@@ -267,7 +267,10 @@ jobs:
             --instafail \
             --durations=50 \
             batch/test/test_utils.py \
-            batch/test/test_time_limited_max_size_cache.py
+            batch/test/test_time_limited_max_size_cache.py \
+            batch/test/test_pool_scheduler.py \
+            batch/test/test_job_list_unit.py \
+            batch/test/test_worker_api_auth.py
 
   check-ui:
     name: Check UI
@@ -299,7 +302,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: '**/pinned-requirements.txt'
 

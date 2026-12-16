@@ -3,7 +3,6 @@ package is.hail.backend.spark
 import is.hail.annotations._
 import is.hail.backend._
 import is.hail.backend.Backend.PartitionFn
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits._
 import is.hail.expr.Validate
 import is.hail.expr.ir._
@@ -17,8 +16,10 @@ import is.hail.types._
 import is.hail.types.physical.{PStruct, PTuple}
 import is.hail.utils._
 
+import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 import scala.concurrent.{CancellationException, ExecutionException}
+import scala.ref.WeakReference
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
@@ -34,7 +35,10 @@ import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.SparkSession
 import sourcecode.Enclosing
 
-class SparkBroadcastValue[T](bc: Broadcast[T]) extends BroadcastValue[T] with Serializable {
+private class SparkBroadcastValue[T](
+  @transient val key: RefEquality[AnyRef],
+  bc: Broadcast[T],
+) extends BroadcastValue[T] with Serializable {
   override def value: T = bc.value
 }
 
@@ -82,8 +86,6 @@ object SparkBackend extends Logging {
   StreamReadConstraints.overrideDefaultStreamReadConstraints(
     StreamReadConstraints.builder().maxStringLength(Integer.MAX_VALUE).build()
   )
-
-  is.hail.linalg.registerImplOpMulMatrix_DMD_DVD_eq_DVD
 
   private var theSparkBackend: SparkBackend = _
 
@@ -203,14 +205,36 @@ class AnonymousDependency[T](val _rdd: RDD[T]) extends NarrowDependency[T](_rdd)
   override def getParents(partitionId: Int): Seq[Int] = Seq.empty
 }
 
+// Top-level (not a member of the anonymous RDD in mapCollectPartitions) so it carries
+// no implicit $outer pointer back to the enclosing RDD instance -- otherwise every task's
+// serialized Partition drags the whole RDD (and its full `contexts` array, `f`, etc.)
+// along with it, not just this partition's own `data`.
+private[spark] case class RDDPartition(data: Array[Byte], override val index: Int) extends Partition
+
 class SparkBackend(val spark: SparkSession) extends Backend with Logging {
 
   // cached for convenience
   val sc: SparkContext =
     spark.sparkContext
 
+  private[this] val broadcasts =
+    mutable.WeakHashMap.empty[RefEquality[_], WeakReference[BroadcastValue[_]]]
+
   override def broadcast[T: ClassTag](value: T): BroadcastValue[T] =
-    new SparkBroadcastValue[T](sc.broadcast(value))
+    broadcasts.synchronized {
+      val key = RefEquality(value.asInstanceOf[AnyRef])
+      val existing = broadcasts.get(key)
+      existing
+        .flatMap(_.get)
+        .getOrElse {
+          // `made` keeps `key` alive while the broadcast is live; remove stale entries first.
+          if (existing.isDefined) broadcasts.remove(key): Unit
+          val made = new SparkBroadcastValue(key, sc.broadcast(value))
+          broadcasts(key) = WeakReference(made)
+          made
+        }
+        .asInstanceOf[BroadcastValue[T]]
+    }
 
   override def runtimeContext(ctx: ExecuteContext): DriverRuntimeContext =
     new DriverRuntimeContext {
@@ -233,13 +257,13 @@ class SparkBackend(val spark: SparkSession) extends Backend with Logging {
             dep <- rvdDep.deps
           } yield new AnonymousDependency(dep.asInstanceOf[RVDDependency].rvd.crdd.rdd)
 
+        // Globals belong to this stage alone, so they skip the `broadcast` cache and are
+        // destroyed when the stage ends.
         val globalsBc = sc.broadcast(globals)
         val fsBc = ctx.fsBc
 
         val rdd: RDD[Array[Byte]] =
           new RDD[Array[Byte]](sc, sparkDeps) {
-
-            case class RDDPartition(data: Array[Byte], override val index: Int) extends Partition
 
             override protected val getPartitions: Array[Partition] =
               Array.tabulate(contexts.length)(index => RDDPartition(contexts(index), index))
@@ -385,7 +409,7 @@ class SparkBackend(val spark: SparkSession) extends Backend with Logging {
     val sortColIndexOrd = sortFields.map { case SortField(n, so) =>
       val i = rowType.fieldIdx(n)
       val f = rowType.fields(i)
-      val fo = f.typ.ordering(ctx.stateManager)
+      val fo = f.typ.ordering
       if (so == Ascending) fo else fo.reverse
     }
 
@@ -402,13 +426,12 @@ class SparkBackend(val spark: SparkSession) extends Backend with Logging {
     RVDTableReader(RVD.unkeyed(rowPType, orderedCRDD), globalsLit, rt)
   }
 
-  override def tableToTableStage(ctx: ExecuteContext, inputIR: TableIR, analyses: LoweringAnalyses)
-    : TableStage =
-    CanLowerEfficiently(ctx, inputIR) match {
+  override def tableToTableStage(lctx: LoweringContext, inputIR: TableIR): TableStage =
+    CanLowerEfficiently(lctx.ctx, inputIR) match {
       case Some(failReason) =>
         logger.info(s"SparkBackend: could not lower IR to table stage: $failReason")
-        ExecuteRelational(ctx, inputIR).asTableStage(ctx)
+        ExecuteRelational(lctx, inputIR).asTableStage(lctx.ctx)
       case None =>
-        LowerTableIR.applyTable(inputIR, DArrayLowering.All, ctx, analyses)
+        LowerTableIR.applyTable(inputIR, DArrayLowering.All, lctx)
     }
 }

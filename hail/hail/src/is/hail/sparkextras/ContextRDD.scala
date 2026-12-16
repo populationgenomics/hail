@@ -3,86 +3,16 @@ package is.hail.sparkextras
 import is.hail.asm4s.HailClassLoader
 import is.hail.backend.ExecuteContext
 import is.hail.backend.spark.{unsafeHailClassLoaderForSparkWorkers, SparkBackend, SparkTaskContext}
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.rvd.RVDContext
 import is.hail.sparkextras.ContextRDD.{inCtx, Element}
 import is.hail.sparkextras.implicits.{toRichContextRDD, toRichRDD, toRichSC}
 import is.hail.utils._
 
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 import scala.reflect.ClassTag
 
 import org.apache.spark._
 import org.apache.spark.rdd._
-
-object Combiner {
-  def apply[U](zero: => U, combine: (U, U) => U, commutative: Boolean, associative: Boolean)
-    : Combiner[U] = {
-    assert(associative)
-    if (commutative)
-      new CommutativeAndAssociativeCombiner(zero, combine)
-    else
-      new AssociativeCombiner(zero, combine)
-  }
-}
-
-abstract class Combiner[U] {
-  def combine(i: Int, value0: U): Unit
-
-  def result(): U
-}
-
-class CommutativeAndAssociativeCombiner[U](zero: => U, combine: (U, U) => U) extends Combiner[U] {
-  var state: U = zero
-
-  override def combine(i: Int, value0: U): Unit = state = combine(state, value0)
-
-  override def result(): U = state
-}
-
-class AssociativeCombiner[U](zero: => U, combine: (U, U) => U) extends Combiner[U] with Logging {
-
-  case class TreeValue(var value: U, var end: Int)
-
-  // The type U may contain resources, e.g. regions. 't' has ownership of every
-  // U it holds.
-  private val t = new java.util.TreeMap[Int, TreeValue]()
-
-  override def combine(i: Int, value0: U): Unit = {
-    logger.info(s"at result $i, AssociativeCombiner contains ${t.size()} queued results")
-    var value = value0
-    var end = i
-
-    val nexttv = t.get(i + 1)
-    if (nexttv != null) {
-      value = combine(value, nexttv.value)
-      end = nexttv.end
-      t.remove(i + 1)
-    }
-
-    val prevEntry = t.floorEntry(i - 1)
-    if (prevEntry != null) {
-      val prevtv = prevEntry.getValue
-      if (prevtv.end == i - 1) {
-        prevtv.value = combine(prevtv.value, value)
-        prevtv.end = end
-        return
-      }
-    }
-
-    t.put(i, TreeValue(value, end))
-  }
-
-  override def result(): U = {
-    // after 'result' returns, 't' owns no values.
-    val n = t.size()
-    if (n > 0) {
-      assert(n == 1)
-      t.firstEntry().getValue.value
-    } else
-      zero
-  }
-}
 
 object ContextRDD {
 

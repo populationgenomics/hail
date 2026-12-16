@@ -52,11 +52,10 @@ data:
 {% else %}
                       path_prefix: /{{ default_ns.name }}/auth/api/v1alpha/verify_system_permission?permission=view_monitoring_dashboards&url=
 {% endif %}
-                      authorization_request:
-                        allowed_headers:
-                          patterns:
-                            exact: "Cookie"
-                            ignore_case: true
+                    allowed_headers:
+                      patterns:
+                        - exact: "Cookie"
+                          ignore_case: true
                 - name: envoy.filters.http.router
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -120,8 +119,6 @@ metadata:
   name: grafana
   labels:
     app: grafana
-  annotations:
-    "cluster-autoscaler.kubernetes.io/safe-to-evict": "true"
 spec:
   selector:
     matchLabels:
@@ -132,6 +129,8 @@ spec:
     metadata:
       labels:
         app: grafana
+      annotations:
+        "cluster-autoscaler.kubernetes.io/safe-to-evict": "true"
     spec:
       priorityClassName: auxiliary
 {% if deploy %}
@@ -236,10 +235,8 @@ spec:
            limits:
              cpu: "1"
              memory: "200M"
-         ports:
-          - containerPort: 3000
        - name: envoy
-         image: "{{ global.docker_prefix }}/envoyproxy/envoy:v1.33.0"
+         image: "{{ global.docker_prefix }}/envoyproxy/envoy:v1.40.2"
          command:
            - /usr/local/bin/envoy
            - --config-path
@@ -284,6 +281,8 @@ metadata:
 data:
   grafana.ini: |
     [server]
+    # Only reachable through the envoy sidecar, which enforces Hail auth
+    http_addr = 127.0.0.1
 {% if deploy %}
     domain = grafana.{{ global.domain }}
 {% else %}

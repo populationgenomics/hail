@@ -6,15 +6,17 @@ import is.hail.TestUtils._
 import is.hail.annotations.RowSeq
 import is.hail.backend.ExecuteContext
 import is.hail.collection.FastSeq
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.expr.ir._
 import is.hail.expr.ir.TestUtils._
 import is.hail.expr.ir.defs._
 import is.hail.expr.ir.implicits.forTesting._
 import is.hail.io.fs.FS
+import is.hail.types.RTable
 import is.hail.types.virtual._
 import is.hail.utils.Interval
 import is.hail.variant.Locus
+
+import scala.collection.immutable.ArraySeq
 
 import org.junit.jupiter.api.{Disabled, Test}
 import org.scalactic.{Equivalence, Prettifier}
@@ -77,7 +79,7 @@ class SimplifySuite {
         simplifiableIR,
       )
 
-    assertEvalsTo(TableAggregate(checksRepartitioningIR, IRAggCount), 1L)
+    assertEvalsTo(checksRepartitioningIR.aggregate((_, _) => IRAggCount), 1L)
   }
 
   lazy val base = Literal(TStruct("1" -> TInt32, "2" -> TInt32), RowSeq(1, 2))
@@ -740,6 +742,96 @@ class SimplifySuite {
   def testTableTailPushThrough(ir: TableIR, expected: BaseIR)(implicit ctx: ExecuteContext): Unit =
     ir should simplifyTo(expected)
 
+  def testAggregatingTableMapGlobalsStaysAboveRowFilters(): ArraySeq[TableIR] = {
+    val mapped = TableRange(10, 3).mapGlobals((_, _) => makestruct("n" -> ApplyAggOp(Count())()))
+    ArraySeq(
+      TableHead(mapped, 3L),
+      TableTail(mapped, 3L),
+      TableFilterIntervals(mapped, FastSeq(Interval(RowSeq(0), RowSeq(1), true, false)), true),
+    )
+  }
+
+  @ParameterizedTest
+  def testAggregatingTableMapGlobalsStaysAboveRowFilters(
+    ir: TableIR
+  )(implicit ctx: ExecuteContext
+  ): Unit =
+    ir should simplifyTo(ir)
+
+  @Test def testAggregatingTableMapGlobalsDoesNotMerge(implicit ctx: ExecuteContext): Unit = {
+    val inner = TableRange(10, 3).mapGlobals((_, _) => makestruct("a" -> I64(1)))
+    val outer = inner.mapGlobals((g, _) => makestruct("b" -> ApplyAggOp(Sum())(g.get("a"))))
+    outer should simplifyTo(outer)
+  }
+
+  @Test def testTableGetGlobalsOfAggregatingTableMapGlobals(implicit ctx: ExecuteContext): Unit = {
+    val table = TableRange(10, 3)
+    def newGlobals = makestruct("n" -> ApplyAggOp(Count())())
+    // Simplify also drops the key under an aggregating TableMapGlobals
+    table.mapGlobals((_, _) => newGlobals).getGlobals should
+      simplifyTo(table.keyBy(FastSeq()).mapGlobals((_, _) => newGlobals).getGlobals)
+  }
+
+  def testAggregateKeyAndOrder() = {
+    def keyed: TableIR = TableRange(10, 3)
+    def unkeyed: TableIR = keyed.keyBy(FastSeq())
+    def descending(t: TableIR): TableIR = TableOrderBy(t, FastSeq(SortField("idx", Descending)))
+
+    def count(t: TableIR): IR =
+      t.aggregate((_, _) => ApplyAggOp(Count())())
+    def collect(t: TableIR): IR =
+      t.aggregate((_, row) => ApplyAggOp(Collect())(row.get("idx")))
+    def fold(t: TableIR): IR =
+      t.aggregate((_, row) =>
+        aggFoldIR(I32(0))(acc => acc * I32(2) + row.get("idx"))((l, r) => l * I32(2) + r)
+      )
+    def countAndStreamAgg(t: TableIR): IR =
+      t.aggregate((_, _) =>
+        makestruct(
+          "n" -> ApplyAggOp(Count())(),
+          "xs" -> StreamRange(0, 3, 1).streamAgg(ApplyAggOp(Collect())(_)),
+        )
+      )
+
+    Seq(
+      count(descending(keyed)) -> count(unkeyed),
+      count(descending(unkeyed)) -> count(unkeyed),
+      collect(keyed) -> collect(keyed),
+      fold(descending(keyed)) -> fold(descending(keyed)),
+      countAndStreamAgg(keyed) -> countAndStreamAgg(unkeyed),
+    )
+  }
+
+  @ParameterizedTest
+  def testAggregateKeyAndOrder(input: IR, expected: IR)(implicit ctx: ExecuteContext): Unit =
+    input should simplifyTo(expected)
+
+  @Test def testGlobalsAggFusesMapRows(implicit ctx: ExecuteContext): Unit = {
+    def addX(row: Atom): IR = makestruct("idx" -> row.get("idx"), "x" -> (row.get("idx") + 1))
+    def sumX(row: Atom): IR = makestruct("sum" -> ApplyAggOp(Sum())(row.get("x").toL))
+
+    val unkeyed = TableRange(10, 3).keyBy(FastSeq())
+    val mapped = unkeyed.mapRows((_, row) => addX(row)).mapGlobals((_, row) => sumX(row)).getGlobals
+    mapped should
+      simplifyTo(unkeyed.mapGlobals((_, row) => aggBindIR(addX(row))(sumX)).getGlobals)
+    assertEvalsTo(mapped.get("sum"), 55L)
+
+    val keyed = TableRange(10, 3)
+    val keyedMapped =
+      keyed.mapRows((_, row) => addX(row)).mapGlobals((_, row) => sumX(row)).getGlobals
+    keyedMapped should simplifyTo(
+      keyed.keyBy(FastSeq()).mapGlobals((_, row) => aggBindIR(addX(row))(sumX)).getGlobals
+    )
+    assertEvalsTo(keyedMapped.get("sum"), 55L)
+
+    val withScan = unkeyed
+      .mapRows((_, _) => makestruct("x" -> ApplyScanOp(Count())()))
+      .mapGlobals((_, row) => makestruct("sum" -> ApplyAggOp(Sum())(row.get("x"))))
+      .getGlobals
+    withScan should simplifyTo(withScan)
+    assertEvalsTo(withScan.get("sum"), 45L)
+  }
+
   @Test def testNestedFilterIntervals(implicit ctx: ExecuteContext): Unit = {
     var tir: TableIR = TableRange(10, 5)
     def r = Ref(TableIR.rowName, tir.typ.rowType)
@@ -756,10 +848,11 @@ class SimplifySuite {
   @Test def testSimplifyReadFilterIntervals(fs: FS)(implicit ctx: ExecuteContext): Unit = {
     val src = getTestResource("sample-indexed-0.2.52.mt")
 
-    val mnr = MatrixNativeReader(fs, src, None)
+    val mnr = MatrixNativeReader(fs, ctx.references, src, None)
     val mr = MatrixRead(mnr.fullMatrixType, false, false, mnr)
 
-    val tnr = TableNativeReader(fs, TableNativeReaderParameters(src + "/rows", None))
+    val tnr =
+      TableNativeReader(fs, ctx.references, TableNativeReaderParameters(src + "/rows", None))
     val tr = TableRead(tnr.fullType, false, tnr)
 
     val tzr = mr.lower(ctx).asInstanceOf[TableMapGlobals].child.asInstanceOf[TableRead]
@@ -784,6 +877,7 @@ class SimplifySuite {
         false,
         TableNativeReader(
           fs,
+          ctx.references,
           TableNativeReaderParameters(
             src + "/rows",
             Some(NativeReaderOptions(intervals1, tnr.fullType.keyType, true)),
@@ -799,6 +893,7 @@ class SimplifySuite {
         false,
         TableNativeReader(
           fs,
+          ctx.references,
           TableNativeReaderParameters(
             src + "/rows",
             Some(NativeReaderOptions(intersection, tnr.fullType.keyType, true)),
@@ -1096,7 +1191,8 @@ class SimplifySuite {
       (ApplyUnaryPrimOp(Bang, c), x, y, If(c, y, x)),
       (c, If(c, x, y), y, If(c, x, y)),
       (c, x, If(c, x, y), If(c, x, y)),
-      (c, x, x, If(IsNA(c), NA(x.typ), x)),
+      (IsNA(y), x, x.deepCopy, x),
+      (c, x, x.deepCopy, If(c, x, x.deepCopy)),
       (c, True(), False(), c),
       (c, False(), True(), ApplyUnaryPrimOp(Bang, c)),
     )
@@ -1111,6 +1207,20 @@ class SimplifySuite {
   )(implicit ctx: ExecuteContext
   ): Unit =
     If(pred, cnsq, altr) should simplifyTo(expected)
+
+  @Test def testEqualBranchIfKeepsRequiredness(implicit ctx: ExecuteContext): Unit = {
+    val tr = TableRange(4, 2)
+    val row = Ref(TableIR.rowName, tr.typ.rowType)
+    val pred = ApplyComparisonOp(EQ, GetField(row, "idx"), I32(0))
+    val mapped =
+      TableMapRows(tr, InsertFields(row, FastSeq("same" -> If(pred, I32(1), I32(1)))))
+    val simplified = Simplify(ctx, mapped).asInstanceOf[TableIR]
+    val req = Requiredness(simplified, ctx).r.lookup(simplified).asInstanceOf[RTable]
+    assert(
+      req.field("same").required,
+      s"\n${Pretty.sexprStyle(simplified)}\n$req",
+    )
+  }
 
   def testLandSimplification() = {
     def na = NA(TBoolean)

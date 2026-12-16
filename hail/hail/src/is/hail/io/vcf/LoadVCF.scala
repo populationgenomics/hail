@@ -2,10 +2,8 @@ package is.hail.io.vcf
 
 import is.hail.annotations._
 import is.hail.asm4s._
-import is.hail.backend.{BroadcastValue, ExecuteContext, HailStateManager}
-import is.hail.backend.spark.SparkBackend
+import is.hail.backend.{BroadcastValue, ExecuteContext}
 import is.hail.collection.{FastSeq, MissingArrayBuilder}
-import is.hail.collection.compat.immutable.ArraySeq
 import is.hail.collection.implicits.toRichIterable
 import is.hail.expr.JSONAnnotationImpex
 import is.hail.expr.ir.{
@@ -17,7 +15,6 @@ import is.hail.expr.ir.lowering.{LowerMatrixIR, TableStage}
 import is.hail.expr.ir.streams.StreamProducer
 import is.hail.io.{checkGzipOfGlobbedFiles, VCFAttributes, VCFMetadata}
 import is.hail.io.fs.{FS, FileListEntry}
-import is.hail.io.tabix._
 import is.hail.io.vcf.LoadVCF.{getHeaderLines, parseHeader}
 import is.hail.rvd.{RVDPartitioner, RVDType}
 import is.hail.sparkextras.ContextRDD
@@ -29,15 +26,12 @@ import is.hail.utils._
 import is.hail.utils.implicits.toTruncatable
 import is.hail.variant._
 
-import scala.annotation.meta.param
 import scala.annotation.switch
 import scala.collection.BufferedIterator
-import scala.collection.compat._
+import scala.collection.immutable.ArraySeq
 import scala.jdk.CollectionConverters._
 
 import htsjdk.variant.vcf._
-import org.apache.spark.{Partition, TaskContext}
-import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
 import org.json4s.{DefaultFormats, Formats, JValue}
 import org.json4s.JsonAST.{JArray, JObject, JString}
@@ -68,7 +62,7 @@ object VCFHeaderInfo {
 
   val headerTypePType: PType = PType.canonical(headerType, required = false, innerRequired = true)
 
-  def fromJSON(jv: JValue): VCFHeaderInfo = {
+  def fromJSON(jv: JValue, rgs: ReferenceGenomeEnv): VCFHeaderInfo = {
     val sampleIDs =
       (jv \ "sampleIDs").asInstanceOf[JArray].arr.map(_.asInstanceOf[JString].s).to(ArraySeq)
     val infoFlagFields =
@@ -76,7 +70,7 @@ object VCFHeaderInfo {
 
     def lookupFields(name: String) = (jv \ name).asInstanceOf[JArray].arr.map { case elt: JArray =>
       val List(name: JString, typeStr: JString) = elt.arr
-      name.s -> IRParser.parseType(typeStr.s)
+      name.s -> IRParser.parseType(typeStr.s, rgs)
     }.to(ArraySeq)
 
     val infoFields = lookupFields("infoFields")
@@ -176,8 +170,8 @@ case class VCFHeaderInfo(
     (infoType, vaSignature, formatType)
   }
 
-  def writeToRegion(sm: HailStateManager, r: Region, dropAttrs: Boolean): Long = {
-    val rvb = new RegionValueBuilder(sm, r)
+  def writeToRegion(r: Region, dropAttrs: Boolean): Long = {
+    val rvb = new RegionValueBuilder(r)
     rvb.start(VCFHeaderInfo.headerTypePType)
     rvb.startStruct()
     rvb.addAnnotation(rvb.currentType().virtualType, sampleIds.toFastSeq)
@@ -1320,8 +1314,8 @@ object LoadVCF extends Logging {
     }
   }
 
-  def getEntryFloatType(entryFloatTypeName: String): TNumeric = {
-    IRParser.parseType(entryFloatTypeName) match {
+  def getEntryFloatType(entryFloatTypeName: String, rgs: ReferenceGenomeEnv): TNumeric = {
+    IRParser.parseType(entryFloatTypeName, rgs) match {
       case TFloat32 => TFloat32
       case TFloat64 => TFloat64
       case _ => fatal(
@@ -1680,74 +1674,6 @@ object LoadVCF extends Logging {
   }
 }
 
-case class PartitionedVCFPartition(index: Int, chrom: String, start: Int, end: Int)
-    extends Partition
-
-class PartitionedVCFRDD(
-  fsBc: BroadcastValue[FS],
-  file: String,
-  @(transient @param) reverseContigMapping: Map[String, String],
-  @(transient @param) _partitions: Array[Partition],
-) extends RDD[WithContext[String]](SparkBackend.sparkContext, Seq()) {
-
-  val contigRemappingBc =
-    if (reverseContigMapping.size != 0) sparkContext.broadcast(reverseContigMapping) else null
-
-  override protected def getPartitions: Array[Partition] = _partitions
-
-  override def compute(split: Partition, context: TaskContext): Iterator[WithContext[String]] = {
-    val p = split.asInstanceOf[PartitionedVCFPartition]
-
-    val chromToQuery = if (contigRemappingBc != null)
-      contigRemappingBc.value.getOrElse(p.chrom, p.chrom)
-    else p.chrom
-
-    val reg = {
-      val r = new TabixReader(file, fsBc.value)
-      val tid = r.chr2tid(chromToQuery)
-      r.queryPairs(tid, p.start - 1, p.end)
-    }
-    if (reg.isEmpty)
-      return Iterator.empty
-
-    val lines = new TabixLineIterator(fsBc.value, file, reg)
-
-    // clean up
-    val context = TaskContext.get()
-    context.addTaskCompletionListener[Unit]((context: TaskContext) => lines.close()): Unit
-
-    val it: Iterator[WithContext[String]] = new Iterator[WithContext[String]] {
-      private var l = lines.next()
-      private var curIdx: Long = lines.getCurIdx()
-
-      override def hasNext: Boolean = l != null
-
-      override def next(): WithContext[String] = {
-        assert(l != null)
-        val n = l
-        l = lines.next()
-        curIdx = lines.getCurIdx()
-        if (l == null)
-          lines.close()
-        WithContext(n, Context(n, file, Some(curIdx.toInt)))
-      }
-    }
-
-    it.filter { l =>
-      val t1 = l.value.indexOf('\t')
-      val t2 = l.value.indexOf('\t', t1 + 1)
-
-      val chrom = l.value.substring(0, t1)
-      val pos = l.value.substring(t1 + 1, t2).toInt
-
-      if (chrom != chromToQuery) {
-        throw new RuntimeException(s"bad chromosome! $chromToQuery, $l")
-      }
-      p.start <= pos && pos <= p.end
-    }
-  }
-}
-
 object MatrixVCFReader extends Logging {
   def apply(
     ctx: ExecuteContext,
@@ -1782,7 +1708,7 @@ object MatrixVCFReader extends Logging {
     val backend = ctx.backend
     val fs = ctx.fs
 
-    val referenceGenome = params.rg.map(ctx.references)
+    val referenceGenome = params.rg.map(ctx.references.resolve)
 
     referenceGenome.foreach(_.validateContigRemap(params.contigRecoding))
 
@@ -1871,6 +1797,7 @@ object MatrixVCFReader extends Logging {
       fileListEntries,
       referenceGenome,
       header1,
+      ctx.references,
     )
   }
 
@@ -1912,6 +1839,7 @@ class MatrixVCFReader(
   fileListEntries: IndexedSeq[FileListEntry],
   referenceGenome: Option[ReferenceGenome],
   header: VCFHeaderInfo,
+  referenceGenomesInScope: ReferenceGenomeEnv,
 ) extends MatrixHybridReader {
   require(
     params.partitionsJSON.isEmpty || fileListEntries.length == 1,
@@ -1927,9 +1855,12 @@ class MatrixVCFReader(
 
   val (infoPType, rowValuePType, formatPType) = header.getPTypes(
     params.arrayElementsRequired,
-    IRParser.parseType(params.entryFloatTypeName),
+    IRParser.parseType(params.entryFloatTypeName, referenceGenomesInScope),
     params.callFields,
   )
+
+  private[this] val partitionsType: Option[Type] =
+    params.partitionsTypeStr.map(IRParser.parseType(_, referenceGenomesInScope))
 
   override def fullMatrixTypeWithoutUIDs: MatrixType = MatrixType(
     globalType = TStruct.empty,
@@ -1937,7 +1868,7 @@ class MatrixVCFReader(
     colKey = ArraySeq("s"),
     rowType = TStruct(
       ArraySeq(
-        "locus" -> TLocus.schemaFromRG(referenceGenome.map(_.name)),
+        "locus" -> TLocus.schemaFromRG(referenceGenome),
         "alleles" -> TArray(TString),
       )
         ++ rowValuePType.fields.map(f => f.name -> f.typ.virtualType): _*
@@ -1951,7 +1882,7 @@ class MatrixVCFReader(
     PCanonicalStruct(
       true,
       FastSeq(
-        "locus" -> PCanonicalLocus.schemaFromRG(referenceGenome.map(_.name), true),
+        "locus" -> PLocus.schemaFromRG(referenceGenome, true),
         "alleles" -> PCanonicalArray(PCanonicalString(true), true),
       )
         ++ rowValuePType.fields.map(f => f.name -> f.typ)
@@ -1971,9 +1902,9 @@ class MatrixVCFReader(
 
   override def partitionCounts: Option[IndexedSeq[Long]] = None
 
-  def partitioner(sm: HailStateManager): Option[RVDPartitioner] =
+  lazy val partitioner: Option[RVDPartitioner] =
     params.partitionsJSON.map { partitionsJSON =>
-      val indexedPartitionsType = IRParser.parseType(params.partitionsTypeStr.get)
+      val indexedPartitionsType = partitionsType.get
       val jv = JsonMethods.parse(partitionsJSON)
       val rangeBounds = JSONAnnotationImpex.importAnnotation(jv, indexedPartitionsType)
         .asInstanceOf[IndexedSeq[Interval]]
@@ -1990,7 +1921,6 @@ class MatrixVCFReader(
           )
       }
       new RVDPartitioner(
-        sm,
         Array("locus"),
         fullType.keyType,
         rangeBounds,
@@ -2010,7 +1940,6 @@ class MatrixVCFReader(
 
   def executeGeneric(ctx: ExecuteContext, dropRows: Boolean = false): GenericTableValue = {
     val fs = ctx.fs
-    val sm = ctx.stateManager
 
     val rgBc = referenceGenome.map(ctx.backend.broadcast)
     val localArrayElementsRequired = params.arrayElementsRequired
@@ -2020,7 +1949,7 @@ class MatrixVCFReader(
     val localNSamples = nCols
     val localFilterAndReplace = params.filterAndReplace
 
-    val part = partitioner(ctx.stateManager)
+    val part = partitioner
     val lines = part match {
       case Some(partitioner) =>
         GenericLines.readTabix(
@@ -2066,7 +1995,7 @@ class MatrixVCFReader(
           LowerMatrixIR.entriesFieldName,
         )
 
-        val rvb = new RegionValueBuilder(sm, region)
+        val rvb = new RegionValueBuilder(region)
 
         val abs = new MissingArrayBuilder[String]
         val abi = new MissingArrayBuilder[Int]
@@ -2162,7 +2091,7 @@ case class GVCFPartitionReader(
   callFields: Set[String],
   entryFloatType: Type,
   arrayElementsRequired: Boolean,
-  rg: Option[String],
+  rg: Option[ReferenceGenome],
   contigRecoding: Map[String, String],
   skipInvalidLoci: Boolean,
   filterAndReplace: TextInputFilterAndReplace,
@@ -2184,7 +2113,7 @@ case class GVCFPartitionReader(
   lazy val fullRowPType: PCanonicalStruct = PCanonicalStruct(
     true,
     FastSeq(
-      ("locus", PCanonicalLocus.schemaFromRG(rg, true)),
+      ("locus", PLocus.schemaFromRG(rg, true)),
       ("alleles", PCanonicalArray(PCanonicalString(true), true)),
     )
       ++ rowValueType.fields.map(f => (f.name, f.typ))
@@ -2202,7 +2131,7 @@ case class GVCFPartitionReader(
     ]
 
   override def toJValue: JValue = {
-    implicit val formats: Formats = DefaultFormats
+    implicit val formats: Formats = DefaultFormats + new ReferenceGenomeNameSerializer(None)
     decomposeWithName(this, "MatrixVCFReader")
   }
 
@@ -2255,7 +2184,6 @@ case class GVCFPartitionReader(
                 classOf[String],
                 classOf[Int],
                 classOf[Int],
-                classOf[HailStateManager],
                 classOf[Region],
                 classOf[Region],
                 classOf[PStruct],
@@ -2276,7 +2204,6 @@ case class GVCFPartitionReader(
                 contig,
                 start,
                 end,
-                cb.emb.getObject(cb.emb.ecb.ctx.stateManager),
                 outerRegion,
                 eltRegion,
                 mb.getPType(requestedPType),
