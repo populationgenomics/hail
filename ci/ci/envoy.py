@@ -84,7 +84,6 @@ def gateway_default_host(service: Service, domain: str) -> dict:
         domains.append(domain)
 
     return {
-        '@type': 'type.googleapis.com/envoy.config.route.v3.VirtualHost',
         'name': service.name,
         'domains': domains,
         'routes': [
@@ -110,7 +109,6 @@ def gateway_default_host(service: Service, domain: str) -> dict:
 
 def gateway_internal_host(services_per_namespace: Dict[str, List[Service]], domain: str) -> dict:
     return {
-        '@type': 'type.googleapis.com/envoy.config.route.v3.VirtualHost',
         'name': 'internal',
         'domains': [f'internal.{domain}'],
         'routes': [
@@ -129,7 +127,6 @@ def gateway_internal_host(services_per_namespace: Dict[str, List[Service]], doma
 
 def internal_gateway_default_host(service: Service) -> dict:
     return {
-        '@type': 'type.googleapis.com/envoy.config.route.v3.VirtualHost',
         'name': service.name,
         'domains': [f'{service.name}.hail'],
         'routes': [
@@ -146,7 +143,6 @@ def internal_gateway_default_host(service: Service) -> dict:
 
 def internal_gateway_internal_host(services_per_namespace: Dict[str, List[Service]]) -> dict:
     return {
-        '@type': 'type.googleapis.com/envoy.config.route.v3.VirtualHost',
         'name': 'internal',
         'domains': ['internal.hail'],
         'routes': [
@@ -255,11 +251,11 @@ def make_cluster(name: str, address: str, proxy: str, *, verify_ca: bool) -> dic
                 }
             ],
         },
-        'transport_socket': upstream_transport_socket(proxy, verify_ca),
+        'transport_socket': upstream_transport_socket(proxy, address, verify_ca),
     }
 
 
-def upstream_transport_socket(proxy: str, verify_ca: bool) -> dict:
+def upstream_transport_socket(proxy: str, address: str, verify_ca: bool) -> dict:
     if verify_ca:
         return {
             'name': 'envoy.transport_sockets.tls',
@@ -272,8 +268,15 @@ def upstream_transport_socket(proxy: str, verify_ca: bool) -> dict:
                             'private_key': {'filename': f'/ssl-config/{proxy}-key.pem'},
                         },
                     ],
+                    # Every Hail principal holds a cert from the same root, so the CA alone doesn't identify
+                    # the service: also require the cert to name the address we connected to.
+                    'validation_context': {
+                        'trusted_ca': {'filename': f'/ssl-config/{proxy}-outgoing.pem'},
+                        'match_typed_subject_alt_names': [
+                            {'san_type': 'DNS', 'matcher': {'exact': address}},
+                        ],
+                    },
                 },
-                'validation_context': {'filename': f'/ssl-config/{proxy}-outgoing.pem'},
             },
         }
 
@@ -283,9 +286,9 @@ def upstream_transport_socket(proxy: str, verify_ca: bool) -> dict:
             '@type': 'type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext',
             'common_tls_context': {
                 'tls_certificates': [],
-            },
-            'validation_context': {
-                'trust_chain_verification': 'ACCEPT_UNTRUSTED',
+                'validation_context': {
+                    'trust_chain_verification': 'ACCEPT_UNTRUSTED',
+                },
             },
         },
     }

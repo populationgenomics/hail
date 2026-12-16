@@ -1604,8 +1604,14 @@ class Tests(unittest.TestCase):
 
     def test_aggregate_localize_false(self):
         ht = hl.utils.range_table(10)
-        ht = ht.annotate(y=ht.idx + ht.aggregate(hl.agg.max(ht.idx), _localize=False))
+        max_idx = ht.aggregate(hl.agg.max(ht.idx), _localize=False)
+        assert max_idx._ir.base_search(lambda x: isinstance(x, ir.TableGetGlobals))
+        assert max_idx._ir.base_search(lambda x: isinstance(x, ir.TableMapGlobals))
+        ht = ht.annotate(y=ht.idx + max_idx)
         assert ht.y.collect() == [x + 9 for x in range(10)]
+
+        min_idx = ht.aggregate(hl.agg.min(ht.idx), False)
+        assert hl.eval(min_idx) == 0
 
     def test_collect_localize_false(self):
         ht = hl.utils.range_table(10)
@@ -2443,6 +2449,126 @@ def test_table_randomness_map_globals_without_body_randomness():
     t2 = rt.annotate_globals(x=1)
     assert_contains_node(t2, ir.TableMapGlobals)
     assert_unique_uids(t2)
+
+
+def test_table_randomness_map_globals_with_agg_randomness():
+    rt = hl.utils.range_table(10, 3)
+    t = rt.annotate_globals(xs=hl.agg.collect_as_set(hl.rand_int64()))
+    assert_contains_node(t, ir.TableMapGlobals)
+    assert len(hl.eval(t.xs)) == 10
+    assert t.row.dtype == rt.row.dtype
+    assert_unique_uids(t)
+
+
+def test_table_map_globals_hides_row_uid_from_aggregated_row():
+    rt = hl.utils.range_table(10, 3)
+    expected_rows = [hl.Struct(idx=i) for i in range(10)]
+
+    def bare_row():
+        return ir.Ref('row', rt.row.dtype)
+
+    def map_globals(collected):
+        new_globals = ir.MakeStruct([('xs', ir.ApplyAggOp('Collect', [], [collected]))])
+        return hl.Table(ir.TableMapGlobals(rt._tir, new_globals))
+
+    t1 = map_globals(bare_row()).annotate(r=hl.rand_int64())
+    assert hl.eval(t1.xs) == expected_rows
+    assert_unique_uids(t1)
+
+    t2 = map_globals(ir.MakeTuple([bare_row(), hl.rand_int64()._ir]))
+    xs = hl.eval(t2.xs)
+    assert [row for row, _ in xs] == expected_rows
+    assert len({r for _, r in xs}) == 10
+    assert t2.row.dtype == rt.row.dtype
+
+
+def test_annotate_globals_aggregates_rows():
+    ht = hl.utils.range_table(10, 3)
+    ht = ht.annotate_globals(n_rows=hl.agg.count())
+    assert hl.eval(ht.n_rows) == 10
+    assert ht.idx.collect() == list(range(10))
+
+
+def test_annotate_globals_aggregates_rows_with_globals():
+    ht = hl.utils.range_table(10, 3).annotate_globals(a=2)
+    ht = ht.annotate_globals(s=hl.agg.sum(ht.idx * ht.a), t=ht.a + 1)
+    assert hl.eval(ht.globals) == hl.Struct(a=2, s=90, t=3)
+
+
+def test_annotate_globals_aggregates_filtered_rows():
+    ht = hl.utils.range_table(10, 3)
+    ht = ht.filter(ht.idx % 2 == 0)
+    ht = ht.annotate_globals(xs=hl.agg.collect(ht.idx))
+    assert hl.eval(ht.xs) == [0, 2, 4, 6, 8]
+
+
+def test_select_globals_aggregates_rows():
+    ht = hl.utils.range_table(10, 3).annotate_globals(a=1, b=2)
+    ht = ht.select_globals(ht.a, m=hl.agg.max(ht.idx))
+    assert hl.eval(ht.globals) == hl.Struct(a=1, m=9)
+
+
+def test_transmute_globals_aggregates_rows():
+    ht = hl.utils.range_table(10, 3).annotate_globals(a=1, b=2)
+    ht = ht.transmute_globals(c=hl.agg.sum(ht.idx) + ht.a)
+    assert hl.eval(ht.globals) == hl.Struct(b=2, c=46)
+
+
+def test_annotate_globals_rejects_unaggregated_row_field():
+    ht = hl.utils.range_table(10, 3)
+    with pytest.raises(ExpressionException, match='scope violation'):
+        ht.annotate_globals(x=ht.idx)
+
+
+def test_table_aggregate_missing_scalar_and_join():
+    empty = hl.utils.range_table(10).filter(False)
+    assert empty.aggregate(hl.agg.min(empty.idx)) is None
+    assert empty.aggregate(hl.missing(hl.tint32)) is None
+    assert empty.aggregate(5) == 5
+
+    ht1 = hl.utils.range_table(5, 2)
+    ht2 = hl.utils.range_table(5, 2)
+    ht2 = ht2.annotate(v=ht2.idx * 2)
+    assert ht1.aggregate(hl.agg.sum(ht2[ht1.idx].v)) == 20
+
+
+def test_table_aggregate_randomness_with_row_struct():
+    ht = hl.utils.range_table(10, 3)
+    res = ht.aggregate(hl.agg.collect((ht.row, hl.rand_int64())))
+    assert [row for row, _ in res] == [hl.Struct(idx=i) for i in range(10)]
+    assert len({r for _, r in res}) == 10
+
+    r_val = ht.aggregate(hl.rand_int64())
+    assert isinstance(r_val, int)
+
+    res_both = ht.aggregate(hl.agg.collect((ht.row, hl.rand_int64())).map(lambda x: (x[0], x[1], hl.rand_int64())))
+    assert [r for r, _, _ in res_both] == [hl.Struct(idx=i) for i in range(10)]
+    assert len({r1 for _, r1, _ in res_both}) == 10
+    assert len({r2 for _, _, r2 in res_both}) == 10
+
+
+def test_annotate_globals_and_downstream_row_randomness():
+    ht = hl.utils.range_table(10, 3)
+    ht1 = ht.annotate_globals(x=hl.agg.collect((ht.row, hl.rand_int64()))).annotate(r=hl.rand_int64())
+    assert_unique_uids(ht1)
+    g1 = hl.eval(ht1.x)
+    assert [row for row, _ in g1] == [hl.Struct(idx=i) for i in range(10)]
+    assert len({r for _, r in g1}) == 10
+    assert len(set(ht1.r.collect())) == 10
+
+    ht2 = ht.annotate_globals(rows=hl.agg.collect(ht.row)).annotate(r=hl.rand_int64())
+    assert_unique_uids(ht2)
+    assert hl.eval(ht2.rows) == [hl.Struct(idx=i) for i in range(10)]
+    assert len(set(ht2.r.collect())) == 10
+
+
+def test_table_aggregate_error_preserves_caller():
+    ht1 = hl.utils.range_table(5)
+    ht2 = hl.utils.range_table(5)
+    with pytest.raises(ExpressionException, match="scope violation: 'Table.aggregate'"):
+        ht1.aggregate(ht1.idx)
+    with pytest.raises(ExpressionException, match="'Table.aggregate': source mismatch"):
+        ht1.aggregate(hl.agg.sum(ht2.idx))
 
 
 def test_table_randomness_explode():

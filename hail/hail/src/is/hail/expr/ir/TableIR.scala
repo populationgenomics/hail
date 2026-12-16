@@ -123,7 +123,7 @@ final class TableIROps(val tir: TableIR) extends AnyVal {
       .toDict
 
   def aggregate(f: (Atom, Atom) => IR): IR =
-    TableAggregate(tir, f(global, row))
+    mapGlobals((g, r) => makestruct("__result" -> f(g, r))).getGlobals.get("__result")
 }
 
 object TableLiteral {
@@ -622,7 +622,7 @@ case class PartitionRVDReader(rvd: RVD, uidFieldName: String) extends PartitionR
       val upcastF = mb.genFieldThisRef[AsmFunction2RegionLongLong]("rvdreader_upcast")
 
       val broadcastRVD =
-        mb.getObject[BroadcastRVD](new BroadcastRVD(ctx.backend.asSpark, rvd))
+        mb.getObject[BroadcastRVD](BroadcastRVD(ctx, rvd))
 
       val producer = new StreamProducer {
         override def method: EmitMethodBuilder[_] = mb

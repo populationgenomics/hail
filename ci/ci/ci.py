@@ -8,7 +8,7 @@ import time
 import traceback
 from collections import defaultdict
 from contextlib import AsyncExitStack
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple, TypedDict, Union
 
 import aiohttp_session  # type: ignore
@@ -43,7 +43,13 @@ from hailtop.auth import hail_credentials
 from hailtop.batch_client.aioclient import Batch, BatchClient
 from hailtop.config import get_deploy_config
 from hailtop.hail_logging import AccessLogger
-from hailtop.utils import collect_aiter, humanize_timedelta_msecs, periodically_call, retry_transient_errors
+from hailtop.utils import (
+    collect_aiter,
+    humanize_timedelta_msecs,
+    periodically_call,
+    retry_transient_errors,
+    time_msecs,
+)
 from web_common import (
     render_template,
     set_message,
@@ -54,10 +60,11 @@ from web_common import (
     web_security_headers_swagger,
 )
 
+from . import status as ci_status
 from .constants import AUTHORIZED_USERS, TEAMS, User
 from .environment import CLOUD, DEFAULT_NAMESPACE, DOMAIN, GITHUB_WEBHOOK_SECRET, STORAGE_URI
 from .envoy import Service, create_cds_response, create_rds_response
-from .events import CIEvent, cleanup_old_events, record_event
+from .events import CIEvent, cleanup_old_events, error_condition, is_error, record_event
 from .github import (
     PR,
     WIP,
@@ -69,7 +76,7 @@ from .github import (
     describe_exception,
     select_random_teammate,
 )
-from .utils import gcp_logging_queries
+from .utils import gcp_logging_queries, record_success
 
 oauth_path = os.environ.get('HAIL_CI_OAUTH_TOKEN', 'oauth-token/oauth-token')
 if os.path.exists(oauth_path):
@@ -106,6 +113,7 @@ class PRConfig(TypedDict):
     out_of_date: bool
     review_requests: List[Dict[str, Any]]
     reviews: List[Dict[str, Any]]
+    merge_blockers: List[str]
 
 
 async def pr_config(app: web.Application, pr: PR) -> PRConfig:
@@ -129,6 +137,7 @@ async def pr_config(app: web.Application, pr: PR) -> PRConfig:
         'out_of_date': pr.build_state in ['failure', 'success', None] and not pr.is_up_to_date(),
         'review_requests': [r._asdict() for r in pr.review_requests],
         'reviews': [r._asdict() for r in pr.reviews],
+        'merge_blockers': pr.merge_blockers(),
     }
 
 
@@ -623,9 +632,17 @@ async def openapi(request):
 
 
 gh_router = gh_routing.Router()
+# Event types with a registered handler; only these are recorded in LAST_WEBHOOK_MS, so request-supplied event names
+# can't grow it.
+HANDLED_GITHUB_EVENTS: Set[str] = set()
 
 
-@gh_router.register('pull_request')
+def handles_github_event(event_type: str):
+    HANDLED_GITHUB_EVENTS.add(event_type)
+    return gh_router.register(event_type)
+
+
+@handles_github_event('pull_request')
 async def pull_request_callback(event):
     gh_pr = event.data['pull_request']
     number = gh_pr['number']
@@ -638,7 +655,7 @@ async def pull_request_callback(event):
             )
 
 
-@gh_router.register('push')
+@handles_github_event('push')
 async def push_callback(event):
     data = event.data
     ref = data['ref']
@@ -653,7 +670,7 @@ async def push_callback(event):
                 )
 
 
-@gh_router.register('pull_request_review')
+@handles_github_event('pull_request_review')
 async def pull_request_review_callback(event):
     gh_pr = event.data['pull_request']
     number = gh_pr['number']
@@ -684,6 +701,8 @@ async def record_github_webhook_rejection(db: Database, message: str):
 
 async def dispatch_github_event(app: web.Application, event: gh_sansio.Event):
     event.app = app  # type: ignore
+    if event.event in HANDLED_GITHUB_EVENTS:
+        app[AppKeys.LAST_WEBHOOK_MS][event.event] = time_msecs()
     await gh_router.dispatch(event)
 
 
@@ -1269,6 +1288,17 @@ _EVENT_COLUMNS = (
 )
 
 
+def _bool_query_param(query, name: str, *, default: bool) -> bool:
+    value = query.get(name)
+    if value is None:
+        return default
+    if value in ('true', '1'):
+        return True
+    if value in ('false', '0'):
+        return False
+    raise web.HTTPBadRequest(text=f'{name} must be true or false')
+
+
 @routes.get('/api/v1alpha/events')
 @auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
 async def api_events(request: web.Request, _) -> web.Response:
@@ -1303,6 +1333,24 @@ async def api_events(request: web.Request, _) -> web.Response:
             raise web.HTTPBadRequest(text=f'unknown event: {event!r}') from exc
         conditions.append('event = %s')
 
+    if (since_ms := query.get('since_ms')) is not None:
+        try:
+            since = datetime.fromtimestamp(int(since_ms) / 1000, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise web.HTTPBadRequest(text='since_ms must be an integer timestamp') from exc
+        # time is stored as naive UTC
+        conditions.append('time >= %s')
+        args.append(since.replace(tzinfo=None))
+
+    error_sql, error_args = error_condition()
+    if _bool_query_param(query, 'errors_only', default=False):
+        conditions.append(error_sql)
+        args.extend(error_args)
+    if not _bool_query_param(query, 'include_pr_events', default=True):
+        # PR-scoped errors stay, so a PR's failures still show without its routine events
+        conditions.append(f'(pr_number IS NULL OR {error_sql})')
+        args.extend(error_args)
+
     if (cursor := query.get('cursor')) is not None:
         try:
             args.append(int(cursor))
@@ -1335,6 +1383,7 @@ LIMIT %s
             {
                 **{column: r[column] for column in _EVENT_COLUMNS},
                 'time': r['time'].replace(tzinfo=timezone.utc).isoformat(),
+                'is_error': is_error(r['event'], r['message']),
             }
             for r in rows
         ],
@@ -1378,22 +1427,21 @@ def _wb_config_json(cfg: Dict[str, Any]) -> dict:
 
 @routes.get('/api/v1alpha/watched_branches')
 @auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
-async def api_watched_branches(request: web.Request, _) -> web.Response:
+async def api_watched_branches(_request: web.Request, _) -> web.Response:
+    # Branch identity and config only; CI state is on the status endpoints
     result = [
         {
+            'index': wb.index,
             'branch': wb.branch.name,
             'branch_fqn': wb.branch.short_str(),
             'repo': wb.branch.repo.short_str(),
             'sha': wb.sha,
-            'deploy_state': wb.deploy_state,
-            'deploy_batch_id': wb.deploy_batch.id if wb.deploy_batch and isinstance(wb.deploy_batch, Batch) else None,
-            'n_prs': len(wb.prs) if wb.prs else 0,
-            'merge_candidate': wb.merge_candidate.short_str() if wb.merge_candidate else None,
-            'graphql_rate_limit': wb.graphql_rate_limit._asdict() if wb.graphql_rate_limit else None,
+            'deployable': wb.deployable,
+            'mergeable': wb.mergeable,
         }
         for wb in watched_branches
     ]
-    return json_response({'branches': result, 'frozen': request.app[AppKeys.FROZEN_MERGE_DEPLOY]})
+    return json_response({'branches': result})
 
 
 @routes.get('/api/v1alpha/watched_branches/{branch}/prs')
@@ -1561,6 +1609,55 @@ async def api_unfreeze(request: web.Request, userdata: UserData) -> web.Response
     app[AppKeys.FROZEN_MERGE_DEPLOY] = False
     await record_event(app[AppKeys.DB], CIEvent.UNFROZEN, username=userdata['username'])
     return json_response({'frozen': False})
+
+
+def _expected_background_loops() -> Dict[str, int]:
+    loops = {cleanup_old_events.__name__: ci_status.HOURLY_LOOP_STALE_MS}
+    if DEFAULT_NAMESPACE == 'default':
+        loops[update_envoy_configs.__name__] = ci_status.LOOP_STALE_MS
+        loops[cleanup_expired_namespaces.__name__] = ci_status.LOOP_STALE_MS
+    return loops
+
+
+def _health_problems(app: web.Application) -> List[str]:
+    return ci_status.health_problems(
+        watched_branches,
+        now_ms=time_msecs(),
+        started_at_ms=app[AppKeys.STARTED_AT_MS],
+        last_webhook_ms=app[AppKeys.LAST_WEBHOOK_MS],
+        loop_last_success_ms=app[AppKeys.LOOP_LAST_SUCCESS_MS],
+        expected_loops=_expected_background_loops(),
+    )
+
+
+@routes.get('/api/v1alpha/ci_developer_status')
+@auth.authenticated_users_with_permission(SystemPermission.READ_CI, redirect=False)
+async def api_ci_developer_status(request: web.Request, _) -> web.Response:
+    app = request.app
+    frozen = app[AppKeys.FROZEN_MERGE_DEPLOY]
+    return json_response({
+        'started_at_ms': app[AppKeys.STARTED_AT_MS],
+        'ci_unhealthy': bool(_health_problems(app)),
+        'frozen': frozen,
+        'branches': [await ci_status.developer_branch_status(wb, app[AppKeys.DB], frozen) for wb in watched_branches],
+    })
+
+
+@routes.get('/api/v1alpha/ci_operator_status')
+@auth.authenticated_users_with_permission(SystemPermission.READ_DEPLOYED_SYSTEM_STATE, redirect=False)
+async def api_ci_operator_status(request: web.Request, _) -> web.Response:
+    app = request.app
+    loop_last_success_ms = app[AppKeys.LOOP_LAST_SUCCESS_MS]
+    return json_response({
+        'started_at_ms': app[AppKeys.STARTED_AT_MS],
+        'health_problems': _health_problems(app),
+        'github': {
+            'last_webhook_ms': app[AppKeys.LAST_WEBHOOK_MS],
+            'last_api_error': ci_status.latest_github_api_error(watched_branches),
+        },
+        'loops': {loop: {'last_success_ms': loop_last_success_ms.get(loop)} for loop in _expected_background_loops()},
+        'branches': [ci_status.operator_branch_status(wb) for wb in watched_branches],
+    })
 
 
 @routes.post('/api/v1alpha/watched_branches/{branch}/prs/{number}/retry')
@@ -1795,15 +1892,10 @@ async def update_loop(app: web.Application):
                 )
         except concurrent.futures.CancelledError:
             raise
-        except Exception as e:  # pylint: disable=broad-except
+        except Exception:  # pylint: disable=broad-except
+            # WatchedBranch._update records the update_failed event
             if wb:
                 log.exception(f'{wb.branch.short_str()} update failed due to exception')
-                await record_event(
-                    app[AppKeys.DB],
-                    CIEvent.UPDATE_FAILED,
-                    target_branch=wb.branch.short_str(),
-                    message=describe_exception(e),
-                )
         await asyncio.sleep(300)
 
 
@@ -1815,9 +1907,16 @@ class AppKeys(CommonAiohttpAppKeys):
     TASK_MANAGER = web.AppKey('task_manager', aiotools.BackgroundTaskManager)
     DEVELOPERS = web.AppKey('developers', List[UserData])
     EXIT_STACK = web.AppKey('exit_stack', AsyncExitStack)
+    STARTED_AT_MS = web.AppKey('started_at_ms', int)
+    LAST_WEBHOOK_MS = web.AppKey('last_webhook_ms', Dict[str, int])
+    LOOP_LAST_SUCCESS_MS = web.AppKey('loop_last_success_ms', Dict[str, int])
 
 
 async def on_startup(app: web.Application):
+    app[AppKeys.STARTED_AT_MS] = time_msecs()
+    app[AppKeys.LAST_WEBHOOK_MS] = {}
+    app[AppKeys.LOOP_LAST_SUCCESS_MS] = {}
+
     exit_stack = AsyncExitStack()
     app[AppKeys.EXIT_STACK] = exit_stack
 
@@ -1838,7 +1937,7 @@ async def on_startup(app: web.Application):
 SELECT frozen_merge_deploy FROM globals;
 """)
 
-    app[AppKeys.FROZEN_MERGE_DEPLOY] = row['frozen_merge_deploy']
+    app[AppKeys.FROZEN_MERGE_DEPLOY] = bool(row['frozen_merge_deploy'])
     app[AppKeys.TASK_MANAGER] = aiotools.BackgroundTaskManager()
     exit_stack.callback(app[AppKeys.TASK_MANAGER].shutdown)
 
@@ -1847,7 +1946,9 @@ SELECT frozen_merge_deploy FROM globals;
         CIEvent.CI_STARTED,
         message=f'version: {os.environ.get("HAIL_SHA")}\npod: {os.environ.get("HOSTNAME")}',
     )
-    app[AppKeys.TASK_MANAGER].ensure_future(periodically_call(3600, cleanup_old_events, app[AppKeys.DB]))
+    app[AppKeys.TASK_MANAGER].ensure_future(
+        periodically_call(3600, record_success(cleanup_old_events, app[AppKeys.LOOP_LAST_SUCCESS_MS]), app[AppKeys.DB])
+    )
 
     if GITHUB_WEBHOOK_SECRET is not None:
         log.info('github webhook signature verification: enabled')
@@ -1866,9 +1967,19 @@ SELECT frozen_merge_deploy FROM globals;
         k8s_client = kubernetes_asyncio.client.CoreV1Api()
         last_applied_envoy_configs: Dict[str, Tuple[dict, dict, float]] = {}
         app[AppKeys.TASK_MANAGER].ensure_future(
-            periodically_call(10, update_envoy_configs, app[AppKeys.DB], k8s_client, last_applied_envoy_configs)
+            periodically_call(
+                10,
+                record_success(update_envoy_configs, app[AppKeys.LOOP_LAST_SUCCESS_MS]),
+                app[AppKeys.DB],
+                k8s_client,
+                last_applied_envoy_configs,
+            )
         )
-        app[AppKeys.TASK_MANAGER].ensure_future(periodically_call(10, cleanup_expired_namespaces, app[AppKeys.DB]))
+        app[AppKeys.TASK_MANAGER].ensure_future(
+            periodically_call(
+                10, record_success(cleanup_expired_namespaces, app[AppKeys.LOOP_LAST_SUCCESS_MS]), app[AppKeys.DB]
+            )
+        )
 
     async with hail_credentials() as creds:
         headers = await creds.auth_headers()

@@ -248,6 +248,12 @@ batch/batch/front_end/static/compiled-js/batches.js: services/ui/dist/.built
 
 batch-image: batch/batch/front_end/static/compiled-js/batches.js
 
+batch/batch/front_end/static/compiled-js/billing.js: services/ui/dist/.built
+	mkdir -p $(@D)
+	cp services/ui/dist/batch/billing.js $@
+
+batch-image: batch/batch/front_end/static/compiled-js/billing.js
+
 batch/batch/driver/static/compiled-js/index.js: services/ui/dist/.built
 	mkdir -p $(@D)
 	cp services/ui/dist/batch_driver/index.js $@
@@ -326,8 +332,8 @@ terra-batch-worker-image: batch-worker-image
 		--build-arg BASE_IMAGE=$(shell cat batch-worker-image)
 	echo $(IMAGE_NAME) > $@
 
-letsencrypt-image:
-	./docker-build.sh letsencrypt Dockerfile $(IMAGE_NAME)
+letsencrypt-image: $(shell git ls-files letsencrypt/Dockerfile letsencrypt/letsencrypt.sh letsencrypt/revoke-certs.sh)
+	./docker-build.sh letsencrypt Dockerfile $(IMAGE_NAME) --pull
 	echo $(IMAGE_NAME) > $@
 
 $(PRIVATE_REGISTRY_IMAGES): pushed-private-%-image: %-image
@@ -365,6 +371,7 @@ run-dev-proxy: ci/ci/static/compiled-js/flaky_tests.js \
     batch/batch/front_end/static/compiled-js/job.js \
     batch/batch/front_end/static/compiled-js/batch.js \
     batch/batch/front_end/static/compiled-js/batches.js \
+    batch/batch/front_end/static/compiled-js/billing.js \
     batch/batch/driver/static/compiled-js/index.js \
     monitoring/monitoring/static/compiled-js/index.js \
     auth/auth/static/compiled-js/index.js \
@@ -392,7 +399,7 @@ ui-js-watch-pr: services/ui/node_modules/.package-lock.json
 
 .PHONY: ui-js-watch-batch
 ui-js-watch-batch: services/ui/node_modules/.package-lock.json
-	cd services/ui && npx esbuild src/batch/job.tsx src/batch/batch.tsx src/batch/batches.tsx --bundle --jsx=automatic --format=esm --outdir=../../batch/batch/front_end/static/compiled-js --minify --watch=forever
+	cd services/ui && npx esbuild src/batch/job.tsx src/batch/batch.tsx src/batch/batches.tsx src/batch/billing.tsx --bundle --jsx=automatic --format=esm --outdir=../../batch/batch/front_end/static/compiled-js --minify --watch=forever
 
 .PHONY: ui-js-watch-batch-driver
 ui-js-watch-batch-driver: services/ui/node_modules/.package-lock.json
