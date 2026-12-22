@@ -100,7 +100,7 @@ dill==0.4.1
     #   pylint
 distlib==0.4.3
     # via virtualenv
-docutils==0.18.1
+docutils==0.23.1
     # via
     #   nbsphinx
     #   sphinx
